@@ -3,8 +3,12 @@ service cloud.firestore {
   match /databases/{database}/documents {
 
     // Only these accounts can write. To add a scorer, add their UID and publish again.
+    // Create the JaffnaCollege user BEFORE publishing, so nobody else can claim it.
     function isAdmin() {
-      return request.auth != null && request.auth.uid in ['0fsqFdSmgPRjQIXbcWcZwc002ED2'];
+      return request.auth != null && (
+        request.auth.uid in ['0fsqFdSmgPRjQIXbcWcZwc002ED2'] ||
+        request.auth.token.email == 'jaffnacollege@jcsb.app' // username JaffnaCollege
+      );
     }
 
     match /matches/{matchId} {

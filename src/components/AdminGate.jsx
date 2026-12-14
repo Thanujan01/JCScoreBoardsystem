@@ -3,14 +3,18 @@ import { LogIn } from 'lucide-react';
 import { useAdmin } from '../firebase/useAdmin.js';
 
 const MESSAGES = {
-  'auth/invalid-credential': 'Email or password is wrong',
-  'auth/invalid-email': 'Enter a valid email address',
+  'auth/invalid-credential': 'Username or password is wrong',
+  'auth/invalid-email': 'Enter a valid username',
   'auth/too-many-requests': 'Too many attempts. Wait a few minutes',
   'auth/network-request-failed': 'No connection. Check the internet and try again',
 };
 
+// Firebase signs in by email, so a username stands for an address. The password
+// is only kept by Firebase, never in this website.
+const emailFor = (name) => (name.includes('@') ? name : `${name.toLowerCase()}@jcsb.app`);
+
 function SignInForm({ signIn }) {
-  const [email, setEmail] = useState('');
+  const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
@@ -20,7 +24,7 @@ function SignInForm({ signIn }) {
     setBusy(true);
     setError('');
     try {
-      await signIn(email.trim(), password);
+      await signIn(emailFor(username.trim()), password);
     } catch (err) {
       setError(MESSAGES[err.code] ?? 'Could not sign in');
       setBusy(false);
@@ -31,8 +35,8 @@ function SignInForm({ signIn }) {
     <form className="gate-card fields" onSubmit={submit}>
       <h1>Scorer sign in</h1>
       <label className="field">
-        <span>Email</span>
-        <input type="email" autoComplete="username" required value={email} onChange={(e) => setEmail(e.target.value)} />
+        <span>Username</span>
+        <input autoComplete="username" autoCapitalize="off" spellCheck="false" required value={username} onChange={(e) => setUsername(e.target.value)} />
       </label>
       <label className="field">
         <span>Password</span>
@@ -40,7 +44,7 @@ function SignInForm({ signIn }) {
       </label>
       {error && <p className="gate-error" role="alert">{error}</p>}
       <button type="submit" className="btn primary" disabled={busy}><LogIn />{busy ? 'Signing in' : 'Sign in'}</button>
-      <a className="link" href="live.html">Watch the live score instead</a>
+      <a className="link" href="./">Watch the live score instead</a>
     </form>
   );
 }

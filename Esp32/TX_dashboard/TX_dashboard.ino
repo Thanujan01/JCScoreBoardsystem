@@ -580,23 +580,13 @@ static void handleSet() {
 }
 
 static void handleWifi() {
-  const String ssid = server.arg("ssid"), match = server.arg("match"), ap = server.arg("appass");
-  if (match.length() && !setMatch(match)) {
-    server.send(400, "text/plain", "That is not a live page link or match code");
-    return;
+  const String ssid = server.arg("ssid");
+  if (ssid.length()) {
+    netAdd(ssid.c_str(), server.arg("pass").c_str());
+    lastErr[0] = 0;
+    cloudSave();
   }
-  if (ap.length() && (ap.length() < 8 || ap.length() >= sizeof(apPass))) {
-    server.send(400, "text/plain", "The P10-CONTROL password needs 8 to 63 characters");
-    return;
-  }
-  if (ssid.length()) { netAdd(ssid.c_str(), server.arg("pass").c_str()); lastErr[0] = 0; }
-  if (ap.length()) strlcpy(apPass, ap.c_str(), sizeof(apPass));
-  cloudSave();
   server.send(200, "application/json", allJson());
-  if (ap.length()) {                       // the phone has to join again
-    delay(500);
-    WiFi.softAP(AP_SSID, apPass, lastChan);
-  }
 }
 
 // Setup mode -> online mode. Everything on the page is saved first.
@@ -670,12 +660,10 @@ void setup() {
   WiFi.persistent(false);
   if (setupMode) {
     WiFi.mode(WIFI_AP_STA);                // STA is only used to list networks
-    ensureApPassword();
-    WiFi.softAP(AP_SSID, apPass, lastChan);  // same channel as online: receivers stay put
+    WiFi.softAP(AP_SSID, AP_PASS, lastChan);  // same channel as online: receivers stay put
     WiFi.setSleep(false);
   } else {
     WiFi.mode(WIFI_STA);
-    ensureApPassword();
     cloudBegin();
     esp_wifi_set_promiscuous(true);
     esp_wifi_set_channel(lastChan, WIFI_SECOND_CHAN_NONE);
@@ -691,7 +679,7 @@ void setup() {
   Serial.printf("protocol v%d, %u bytes/packet, 2 channels per receiver\n",
                 PROTO_VER, (unsigned)sizeof(Msg));
   if (setupMode) {
-    Serial.printf("\n  1. join WiFi  \"%s\"   password  %s\n", AP_SSID, apPass);
+    Serial.printf("\n  1. join WiFi  \"%s\"   password  %s\n", AP_SSID, AP_PASS);
     Serial.printf("  2. open       http://%s/\n", WiFi.softAPIP().toString().c_str());
   } else {
     Serial.println(F("hold the button 2 seconds for setup mode"));

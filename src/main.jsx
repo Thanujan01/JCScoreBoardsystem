@@ -1,4 +1,4 @@
-// Scorer dashboard (index.html).
+// Scorer dashboard (editor.html).
 import { StrictMode } from 'react';
 import { createRoot } from 'react-dom/client';
 import './setup.js';
@@ -13,7 +13,7 @@ const app = isFirebaseConfigured
 
 // Viewer links shared before the live page existed still work.
 if (location.hash.startsWith('#watch=')) {
-  location.replace(new URL(`live.html${location.hash}`, location.href));
+  location.replace(new URL(`./${location.hash}`, location.href));
 } else {
   createRoot(document.getElementById('root')).render(<StrictMode>{app}</StrictMode>);
 }

@@ -1,6 +1,6 @@
 # Jaffna College Score Board System
 
-A live cricket scoreboard. One person scores on a phone or laptop, and any number of screens follow over HiveMQ.
+A live cricket scoreboard. Scorers enter the match on a phone or laptop, and screens and LED panels follow over HiveMQ.
 
 ## Run
 
@@ -15,18 +15,26 @@ npm run build     # static site in dist/
 
 ## Pages
 
-| Page | For | What it does |
-|------|-----|--------------|
-| `index.html` | Scorer | Scoring controls and the board |
-| `live.html` | Public | Live board only, with share and full screen |
+| Address | For | What it does |
+|---------|-----|--------------|
+| `/` | Public | Live board only, with share and full screen |
+| `/editor.html` | Scorers | Username and password, scoring controls and the board |
+| `/live.html` | Old links | Same as `/` |
+
+Both addresses are permanent. The scorer records the match code in Firestore (`liveScores/current`, public to read), and the public page and the LED transmitter look it up there.
+
+## Scorer account
+
+In Firebase Console > Authentication > Users, add the user `jaffnacollege@jcsb.app`, then publish `firestore.rules`. On the sign-in page the username is `JaffnaCollege`. The password is kept by Firebase only, never in this code.
+
+Several devices can score at once. If two enter the same ball, the second is refused with a warning.
 
 ## Put it online
 
 1. `npm run build`
-2. Sign in at https://app.netlify.com/drop and drag the `dist` folder onto the page.
-3. Open the address Netlify gives you, score from there, and use **Share** to send the live link.
+2. Netlify > your site > **Deploys**, drag the `dist` folder into the upload box.
 
-To give the public the short address `.../live.html`, copy the code after `#watch=` in the shared link, add `VITE_MATCH_ID=that-code` to a `.env` file, build again and upload the new `dist` to the same site.
+With your own domain, add it in Netlify under **Domain management**, set `VITE_PUBLIC_URL=https://your-domain` in `.env`, and build and upload again so **Share** shows it.
 
 ## Match day
 
@@ -37,15 +45,13 @@ To give the public the short address `.../live.html`, copy the code after `#watc
 
 To try it before going online, open the app with the **Network** address, not `localhost`. Only devices on the same Wi-Fi can reach it.
 
-The match is saved on the scorer's device, so a refresh or a lost connection does not lose the score. Viewers catch up when the connection returns.
+The match is saved in Firestore and on each scorer's device. Viewers catch up when the connection returns.
 
 ## HiveMQ
 
 By default it uses the free public broker `wss://broker.hivemq.com:8884/mqtt`, which needs no account. It has no uptime promise.
 
-Anyone can publish to a public broker, so each scorer device creates its own signing key. The viewer link holds the public half, and viewers ignore anything not signed by that device. Scores are still **readable** by anyone who looks at the broker, including the player names.
-
-The key stays in the scorer's browser. Clearing the browser's data, or scoring from a different device, creates a new viewer link.
+Anyone can publish to a public broker, so the match has its own signing key, kept in a Firestore document only scorers can read. Viewers and the LED transmitter ignore anything not signed with it. Scores are still **readable** by anyone who looks at the broker, including the player names.
 
 ### Using HiveMQ Cloud instead
 

@@ -91,8 +91,6 @@ pre{font:12px/1.5 ui-monospace,Menlo,monospace;color:#8b949e;margin:0;white-spac
 <div id="found"></div>
 <label for="ssid">Wi-Fi name</label><input type="text" id="ssid" maxlength="32" autocomplete="off" autocapitalize="off">
 <label for="wpw" style="margin-top:10px">Wi-Fi password</label><input type="text" id="wpw" maxlength="64" autocomplete="off" autocapitalize="off">
-<label for="mid" style="margin-top:10px">Live page link or match code</label><input type="text" id="mid" autocomplete="off" autocapitalize="off">
-<label for="apw" style="margin-top:10px">New P10-CONTROL password</label><input type="text" id="apw" maxlength="63" autocomplete="off" autocapitalize="off" placeholder="unchanged">
 <button type="button" id="nsave" class="sendbtn">Save</button>
 <button type="button" id="golive" class="sendbtn dirty">Save and go online</button>
 </div>
@@ -261,7 +259,7 @@ var FIELDS=['Typed message','Total','Wickets','Extras','Batsman 1 name','Batsman
  'Batsman 2 name','Batsman 2 runs','Innings overs','Day overs','Bowler name','Bowler overs',
  'Bowler runs','Bowler wickets','Team 1 name','Team 2 name','Team 1, 1st innings',
  'Team 1, 2nd innings','Team 2, 1st innings','Team 2, 2nd innings'];
-var netDirty=false,savedKey='';
+var savedKey='';
 // Network names come from other people's routers, so they are only ever
 // set as text, never as HTML.
 function row(name,note,action){
@@ -272,27 +270,23 @@ function row(name,note,action){
 function post(url,data){return fetch(url,{method:'POST',body:new URLSearchParams(data)}).then(function(r){
  if(!r.ok)return r.text().then(function(t){q('nst').textContent=t;throw t});return r})}
 function netui(n){
- q('nst').textContent=n.err?'Last try: '+n.err:!n.saved.length?'Choose your Wi-Fi below':
-  !n.match?'Add the live page link':'Ready to go online';
+ q('nst').textContent=n.err?'Last try: '+n.err:!n.saved.length?'Choose your Wi-Fi below':'Ready to go online';
  var key=JSON.stringify(n.saved);
  if(key!==savedKey){savedKey=key;var box=q('saved');box.textContent='';
   n.saved.forEach(function(s){box.appendChild(row(s,'saved, tap to remove',function(){
-   post('/forgetnet',{ssid:s}).then(function(r){return r.json()}).then(draw)}))})}
- if(!netDirty&&document.activeElement!==q('mid'))q('mid').value=n.match}
-['ssid','wpw','mid','apw'].forEach(function(id){q(id).oninput=function(){netDirty=true}});
+   post('/forgetnet',{ssid:s}).then(function(r){return r.json()}).then(draw)}))})}}
 function scanPoll(start){
  fetch('/scan'+(start?'?start=1':'')).then(function(r){return r.json()}).then(function(j){
   if(j.busy){setTimeout(function(){scanPoll(false)},1200);return}
   var box=q('found');box.textContent='';q('scan').textContent='Search again';
   if(!j.nets.length)box.textContent='Nothing found. The ESP32 sees 2.4 GHz networks only.';
   j.nets.forEach(function(w){box.appendChild(row(w.ssid,w.rssi>-60?'strong':w.rssi>-75?'fair':'weak',function(){
-   netDirty=true;q('ssid').value=w.ssid;q('wpw').value='';box.textContent='';q('wpw').focus()}))})})
+   q('ssid').value=w.ssid;q('wpw').value='';box.textContent='';q('wpw').focus()}))})})
   .catch(function(){setTimeout(function(){scanPoll(false)},2000)})}
 q('scan').onclick=function(){q('scan').textContent='Searching...';scanPoll(true)};
 function saveNet(){
- return post('/wifi',{ssid:q('ssid').value,pass:q('wpw').value,match:q('mid').value,appass:q('apw').value})
- .then(function(r){netDirty=false;q('ssid').value='';q('wpw').value='';return r.json()}).then(function(j){
-  draw(j);if(q('apw').value){q('apw').value='';q('nst').textContent='Saved. Join P10-CONTROL with the new password'}})}
+ return post('/wifi',{ssid:q('ssid').value,pass:q('wpw').value})
+ .then(function(r){q('ssid').value='';q('wpw').value='';return r.json()}).then(draw)}
 q('nsave').onclick=function(){saveNet().catch(function(){})};
 q('golive').onclick=function(){
  saveNet().then(function(){return post('/online',{})}).then(function(){

@@ -5,6 +5,6 @@ export default defineConfig({
   plugins: [react()],
   base: './', // works from any folder on a static host
   build: {
-    rolldownOptions: { input: { scorer: 'index.html', live: 'live.html' } },
+    rolldownOptions: { input: { live: 'index.html', oldLive: 'live.html', editor: 'editor.html' } },
   },
 });

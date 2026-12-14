@@ -19,6 +19,15 @@
 #pragma once
 #include <PubSubClient.h>
 #include <Ed25519.h>
+#include <WiFiClientSecure.h>
+#include <HTTPClient.h>
+#include "rootca.h"
+
+#define AP_PASS        "JCboard@2026"    // password of the P10-CONTROL network
+// Where the website records which match is on. Public to read, and only a
+// signed-in scorer can write it (firestore.rules).
+#define MATCH_URL      "https://firestore.googleapis.com/v1/projects/jc-scoreboard-65814/databases/(default)/documents/liveScores/current"
+#define MATCH_RETRY_MS 15000
 
 #define MQTT_HOST      "broker.hivemq.com"
 #define MQTT_PORT      1883              // data is public; the signature protects it
@@ -40,8 +49,7 @@ static PubSubClient mqtt(netClient);
 
 static WifiNet  nets[MAX_NETS];          // newest or last used first
 static int      netCount     = 0;
-static char     matchId[44]  = "";       // public key, base64url
-static char     apPass[64]   = "";       // password of the P10-CONTROL network
+static char     matchId[44]  = "";       // public key, base64url; looked up
 static char     lastErr[80]  = "";       // why going online failed last time
 static uint8_t  lastChan     = ESPNOW_CHANNEL;
 
@@ -59,7 +67,6 @@ static void cloudSave() {
     snprintf(k, sizeof(k), "p%d", i); prefs.putString(k, nets[i].pass);
   }
   prefs.putString("match", matchId);
-  prefs.putString("appass", apPass);
   prefs.putString("err", lastErr);
   prefs.putUChar("chan", lastChan);
   prefs.end();
@@ -74,20 +81,9 @@ static void cloudLoad() {
     snprintf(k, sizeof(k), "p%d", i); prefs.getString(k, nets[i].pass, sizeof(nets[i].pass));
   }
   if (prefs.isKey("match"))  prefs.getString("match", matchId, sizeof(matchId));
-  if (prefs.isKey("appass")) prefs.getString("appass", apPass, sizeof(apPass));
   if (prefs.isKey("err"))    prefs.getString("err", lastErr, sizeof(lastErr));
   lastChan = constrain((int)prefs.getUChar("chan", ESPNOW_CHANNEL), 1, 13);
   prefs.end();
-}
-
-// First boot: a random password, so nobody at the ground can guess it.
-// Call after WiFi.mode(), when the random generator has the radio's noise.
-static void ensureApPassword() {
-  if (strlen(apPass) >= 8) return;
-  static const char abc[] = "abcdefghjkmnpqrstuvwxyz23456789";
-  for (int i = 0; i < 10; i++) apPass[i] = abc[esp_random() % (sizeof(abc) - 1)];
-  apPass[10] = 0;
-  cloudSave();
 }
 
 static void netForget(const char *ssid) {
@@ -199,11 +195,44 @@ static void cloudBegin() {
   mqtt.setKeepAlive(30);
 }
 
+// Asks the website's database which match is on. The code is remembered, so
+// the panels still work if this fails.
+static bool fetchMatch() {
+  WiFiClientSecure tls;
+  tls.setCACert(ROOT_CA);
+  tls.setHandshakeTimeout(8);
+  HTTPClient http;
+  http.setConnectTimeout(5000);
+  http.setTimeout(5000);
+  if (!http.begin(tls, MATCH_URL)) return false;
+  const int status = http.GET();
+  const String body = status == 200 ? http.getString() : String();
+  http.end();
+
+  int at = body.indexOf("\"stringValue\"");       // { "id": { "stringValue": "..." } }
+  if (at >= 0) at = body.indexOf('"', body.indexOf(':', at));
+  const String id = at >= 0 ? body.substring(at + 1, body.indexOf('"', at + 1)) : String();
+  uint8_t key[32];
+  if (id.length() != 43 || !b64url(id.c_str(), 43, key, sizeof(key))) {
+    Serial.printf("[match] no code yet (http %d). Open the score editor once\n", status);
+    return false;
+  }
+  if (id != matchId) {                              // a different match: start over
+    strcpy(matchId, id.c_str());
+    mqtt.disconnect();
+    lastSeq = 0;
+    cloudSave();
+  }
+  Serial.println(F("[match] code up to date"));
+  return true;
+}
+
 // Tries the saved networks in turn until one joins, then stays with it.
 static void cloudLoop() {
   static int      at = 0;
   static bool     trying = false, up = false;
-  static uint32_t since = 0, wifiNext = 0, mqttNext = 0;
+  static bool     looked = false;
+  static uint32_t since = 0, wifiNext = 0, mqttNext = 0, lookNext = 0;
   if (!netCount) return;
   const uint32_t now = millis();
 
@@ -242,6 +271,10 @@ static void cloudLoop() {
                   WiFi.localIP().toString().c_str(), lastChan);
   }
 
+  if (!looked && (int32_t)(now - lookNext) >= 0) {  // once after every start
+    lookNext = now + MATCH_RETRY_MS;
+    looked = fetchMatch();
+  }
   if (!matchId[0]) { ledBlink(600, 1200); return; }
   if (!mqtt.connected()) {
     ledBlink(600, 1200);
@@ -261,24 +294,13 @@ static void cloudLoop() {
 }
 
 /* ---------- setup page ---------- */
-// Accepts the whole viewer link or just the code after "#watch=".
-static bool setMatch(String v) {
-  int at = v.indexOf("watch=");
-  if (at >= 0) v = v.substring(at + 6);
-  v.trim();
-  uint8_t key[32];
-  if (v.length() != 43 || !b64url(v.c_str(), 43, key, sizeof(key))) return false;
-  strcpy(matchId, v.c_str());
-  return true;
-}
-
 static String netJson() {
   String j = "{\"saved\":[";
   for (int i = 0; i < netCount; i++) {
     if (i) j += ",";
     j += "\""; jsonStr(j, nets[i].ssid); j += "\"";
   }
-  j += "],\"match\":\"" + String(matchId) + "\",\"err\":\"";
+  j += "],\"err\":\"";
   jsonStr(j, lastErr);
   return j + "\"}";
 }

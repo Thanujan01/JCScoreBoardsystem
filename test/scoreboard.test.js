@@ -4,7 +4,7 @@ import { apply, fresh, initHistory, parseOvers, reducer } from '../src/cricket/e
 import { createKeys, isMatchId, seal, sealLines, unseal } from '../src/live/sign.js';
 import { hardwareBody, hardwareFields } from '../src/live/hardware.js';
 import nacl from 'tweetnacl';
-import { packHistory, sharedReducer, takeStored, unpackHistory } from '../src/cricket/shared.js';
+import { commit, fromDoc, packHistory, preview, settle } from '../src/cricket/shared.js';
 
 const ready = () => {
   const S = fresh();
@@ -157,24 +157,32 @@ test('the cabinet message is signed and one value per line', () => {
   assert.ok(nacl.sign.detached.verify(new TextEncoder().encode(body), bytes(message.slice(0, cut)), bytes(keys.id)));
 });
 
-test('a shared match: changes get a higher revision, a notice does not', () => {
-  let h = { ...initHistory(ready()), rev: 100 };
-  h = sharedReducer(h, { type: 'run', runs: 4, at: 500 });
-  assert.equal(h.rev, 500);
-  h = sharedReducer(h, { type: 'undo', at: 400 }); // a slower clock still moves forward
-  assert.equal(h.rev, 501);
-  h = sharedReducer(h, { type: 'undo', at: 900 }); // nothing left to undo
-  assert.equal(h.rev, 501);
+const stored = () => ({ id: 'code', secret: 's', rev: 100, data: packHistory(initHistory(ready())) });
+const tap = (key, type, seen, extra) => ({ key, seen, action: { type, at: 500, ...extra } });
+const runs = (doc) => fromDoc(doc).history.now.slots.A1.r;
+
+test('two scorers: the second tap on the same ball is refused', () => {
+  const first = commit(stored(), tap('a', 'run', 100, { runs: 4 }));
+  assert.equal(runs(first.doc), 4);
+  assert.ok(commit(first.doc, tap('b', 'run', 100, { runs: 4 })).stale);
+  assert.equal(runs(commit(first.doc, tap('b', 'run', first.doc.rev, { runs: 1 })).doc), 5);
 });
 
-test('a shared match: another device gets the same board and code', () => {
-  const h = sharedReducer({ ...initHistory(ready()), rev: 1 }, { type: 'run', runs: 6, at: 50 });
-  const doc = { id: 'phone', rev: h.rev, data: packHistory(h) };
-  assert.ok(takeStored(doc, { id: 'laptop' }, 9999)); // the stored code wins
-  assert.ok(takeStored(doc, { id: 'phone' }, 1));
-  assert.ok(!takeStored(doc, { id: 'phone' }, 60)); // our newer offline edits stay
-  assert.ok(!takeStored(undefined, { id: 'phone' }, 0));
-  const copy = sharedReducer(initHistory(), { type: 'load', history: unpackHistory(doc) });
-  assert.deepEqual(copy.now, h.now);
-  assert.equal(packHistory(copy), doc.data);
+test('two scorers: names are merged, not refused', () => {
+  const first = commit(stored(), tap('a', 'run', 100, { runs: 2 }));
+  const second = commit(first.doc, tap('b', 'batter', 100, { index: 1, name: 'Zed' }));
+  assert.equal(runs(second.doc), 2);
+  assert.equal(fromDoc(second.doc).history.now.bat[1].n, 'Zed');
+});
+
+test('two scorers: quick taps from one device all count, once', () => {
+  const doc0 = stored();
+  let state = { base: fromDoc(doc0), queue: [tap('a', 'run', 100, { runs: 1 }), tap('b', 'run', 100, { runs: 1 })] };
+  assert.equal(preview(state.base.history, state.queue).now.slots.A1.r, 2);
+  const saved = commit(doc0, state.queue[0]).doc;
+  state = settle(state, saved, 'a');
+  assert.equal(preview(state.base.history, state.queue).now.slots.A1.r, 2);
+  const again = commit(saved, state.queue[0]).doc;
+  assert.equal(runs(again), 2);
+  assert.equal(commit(again, state.queue[0]).doc, again); // a retry does not add it twice
 });

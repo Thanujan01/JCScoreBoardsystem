@@ -1111,10 +1111,13 @@ web app -> HiveMQ topic jcsb/v1/<match code>/hw -> TX (router Wi-Fi) -> ESP-NOW 
   reaching the server, short flash every 3 s = listening.
 * **Wi-Fi:** up to 5 saved networks, tried in turn. 2.4 GHz only.
 * **Libraries** (TX only): `PubSubClient` (Nick O'Leary), `Crypto` (Rhys Weatherley).
-* **Files:** `mode.h`, `cloud.h`, `web_tx.h` beside `TX_dashboard.ino`. Flash TX
+* **Files:** `mode.h`, `cloud.h`, `rootca.h`, `web_tx.h` beside `TX_dashboard.ino`. Flash TX
   and every RX together.
 * **Message:** `signature\nsequence\n` then 19 values, one per line. The order is
   set in `src/live/hardware.js`, `cloud.h` and `web_tx.h` (`FIELDS`).
+* **Match code:** looked up after each start from Firestore `liveScores/current`
+  (HTTPS, roots in `rootca.h`), then remembered. Nothing to paste.
+* **P10-CONTROL password:** fixed, `AP_PASS` in `cloud.h`.
 * **Security:** the score is Ed25519 signed and checked against the match code.
   The ESP-NOW radio link itself is not authenticated.
 * **Channel:** the router decides it. TX puts its channel in `Msg.flags`; a
