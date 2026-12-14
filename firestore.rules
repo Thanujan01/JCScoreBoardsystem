@@ -1,0 +1,30 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Only these accounts can write. To add a scorer, add their UID and publish again.
+    function isAdmin() {
+      return request.auth != null && request.auth.uid in ['0fsqFdSmgPRjQIXbcWcZwc002ED2'];
+    }
+
+    match /matches/{matchId} {
+      allow read: if true;
+      allow create: if isAdmin();
+      allow update: if isAdmin() && resource.data.matchStatus != 'Completed'; // results are permanent
+      allow delete: if false;
+
+      // Squads and scorer working data
+      match /private/{document} {
+        allow read, write: if isAdmin();
+      }
+    }
+
+    match /liveScores/{matchId} {
+      allow read: if true;
+      allow create, update: if isAdmin();
+      allow delete: if false;
+    }
+
+    // Everything else stays closed.
+  }
+}

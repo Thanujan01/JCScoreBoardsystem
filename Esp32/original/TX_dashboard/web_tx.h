@@ -1,0 +1,346 @@
+/* =====================================================================
+   web_tx.h - the transmitter web page
+   ---------------------------------------------------------------------
+   PUT THIS FILE IN THE SAME FOLDER AS THE .ino SKETCH (next to fonts.h).
+
+   The whole dashboard (HTML + CSS + JavaScript) is one string, PAGE, so it
+   can be edited without touching the firmware. The sketch serves it from
+   flash with   server.send_P(200, "text/html", PAGE);   and nothing is
+   substituted into it: what you see here is exactly what the phone gets.
+
+   Rules when editing:
+     * The page is a C++ raw string whose delimiter is the word HTML. Keep
+       it as one string, and never type the closing delimiter (a right
+       bracket, then HTML, then a double quote) inside the page itself.
+     * Everything must stay inline. The access point has no internet, so no
+       CDN links, web fonts or external images.
+     * The page talks to the firmware only through these URLs:
+         /          the page            /devs         receivers and state (JSON)
+         /set?...   change a setting    /fonts        font names and sizes
+         /discover  /push  /forget  /save   receiver management
+       The names and JSON fields it uses (szpx, yoff, ydy, ...) are defined
+       in the sketch's stateJson() and handleSet(); change both together.
+     * After a change, re-flash the board that serves this page. Receivers
+       (RX_panel) do not use it.
+   ===================================================================== */
+#pragma once
+#include <Arduino.h>      // PROGMEM
+
+static const char PAGE[] PROGMEM = R"HTML(<!doctype html><html><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>P10 Control</title><style>
+*{box-sizing:border-box}
+body{margin:0 auto;max-width:560px;padding:16px;background:#0d1117;color:#e6edf3;
+font:16px/1.45 -apple-system,system-ui,"Segoe UI",Roboto,sans-serif}
+h1{font-size:19px;margin:0 0 3px;display:flex;align-items:center;gap:9px}
+.dot{width:9px;height:9px;border-radius:50%;background:#3fb950;flex:none}
+.dot.off{background:#f85149}
+.sub{color:#8b949e;font-size:13px;margin:0 0 18px}
+.card{background:#161b22;border:1px solid #30363d;border-radius:12px;padding:14px;margin-bottom:12px}
+label{display:block;font-size:12px;color:#8b949e;margin-bottom:8px;letter-spacing:.06em;text-transform:uppercase}
+input[type=text]{width:100%;padding:13px;font-size:19px;border-radius:9px;border:1px solid #30363d;background:#0d1117;color:#fff}
+.sendbtn{width:100%;margin-top:8px;padding:13px;font-size:16px;border:0;border-radius:9px;background:#21262d;color:#8b949e;cursor:pointer}
+.sendbtn.dirty{background:#238636;color:#fff}
+input[type=text]:focus{outline:0;border-color:#1f6feb}
+.seg{display:flex;gap:6px;flex-wrap:wrap}
+.seg button{flex:1;min-width:52px;padding:11px 4px;font-size:14px;border:1px solid #30363d;
+background:#0d1117;color:#8b949e;border-radius:9px;cursor:pointer}
+.seg button.on{background:#1f6feb;border-color:#1f6feb;color:#fff}
+input[type=range]{width:100%;accent-color:#1f6feb}
+.rv{display:flex;justify-content:space-between;font-size:12px;color:#8b949e;margin-top:4px}
+.btns{display:flex;gap:8px}
+.btns button{flex:1;padding:12px;font-size:15px;border:0;border-radius:9px;background:#21262d;color:#e6edf3;cursor:pointer}
+.btns button.pri{background:#238636;color:#fff}
+.btns button.alt{background:#1f6feb;color:#fff}
+.btns button.bad{background:#6e2a2a;color:#fff}
+.half{display:flex;gap:12px}.half>div{flex:1}
+.step{display:flex;align-items:center;gap:8px}
+.ss{display:flex;align-items:center;gap:8px;margin-top:10px}
+.ss input{flex:1;margin:0}
+.ss button{width:46px;padding:10px 0;font-size:21px;border:1px solid #30363d;background:#0d1117;color:#e6edf3;border-radius:9px;cursor:pointer;touch-action:manipulation}
+.step button{width:42px;padding:10px 0;font-size:19px;border:1px solid #30363d;background:#0d1117;color:#e6edf3;border-radius:9px;cursor:pointer}
+.step span{flex:1;text-align:center;font-size:22px;font-weight:600}
+table.grid{border-collapse:separate;border-spacing:4px;margin:10px auto 2px}
+table.grid td{width:42px;height:28px;text-align:center;font-size:13px;background:#0d1117;
+border:1px solid #30363d;border-radius:6px;color:#58a6ff;cursor:pointer;user-select:none}
+table.grid td.sel{background:#1f6feb;border-color:#1f6feb;color:#fff}
+select{width:100%;padding:12px;font-size:16px;border-radius:9px;border:1px solid #30363d;background:#0d1117;color:#e6edf3}
+.hint{font-size:12px;color:#8b949e;text-align:center;margin:6px 0 0}
+.warn{color:#d29922}
+.sw{display:flex;justify-content:space-between;align-items:center;padding:8px 0;font-size:14px;color:#c9d1d9}
+.sw button{width:60px;padding:6px 0;font-size:12px;border:1px solid #30363d;background:#0d1117;color:#8b949e;border-radius:7px;cursor:pointer}
+.sw button.on{background:#1f6feb;border-color:#1f6feb;color:#fff}
+.dev{display:flex;align-items:center;gap:10px;width:100%;padding:11px 12px;margin-bottom:6px;
+border:1px solid #30363d;background:#0d1117;border-radius:10px;cursor:pointer;color:#c9d1d9;text-align:left}
+.dev.on{border-color:#1f6feb;background:#132032}
+.dev .nm{font-size:16px;font-weight:600;color:#e6edf3;flex:1}
+.dev .mt{font-size:11px;color:#8b949e;font-family:ui-monospace,monospace}
+pre{font:12px/1.5 ui-monospace,Menlo,monospace;color:#8b949e;margin:0;white-space:pre-wrap}
+.adv{color:#8b949e;font-size:13px;cursor:pointer;user-select:none}
+#panel{display:none}
+#ctl.off{opacity:.35;pointer-events:none}
+</style></head><body>
+<h1><span class="dot" id="dot"></span>P10 Control</h1>
+<p class="sub" id="sub">searching&hellip;</p>
+
+<div class="card">
+<label>Receivers</label><div id="devs"></div>
+<div class="btns" style="margin-top:8px">
+<button id="disc" class="alt">Search again</button>
+<button id="forget" class="bad">Forget</button></div>
+</div>
+
+<div id="ctl" class="off">
+<div class="card">
+<label for="nm">Name</label>
+<input type="text" id="nm" maxlength="15" placeholder="BAT1" autocomplete="off">
+<label style="margin-top:14px">Link channels A and B</label>
+<div class="seg" id="lk"><button data-v="0">Separate</button><button data-v="1">Side by side</button>
+<button data-v="2">Stacked</button><button data-v="3">Mirror</button></div>
+<p class="hint" id="lkh">&nbsp;</p>
+<label style="margin-top:14px">Channel</label>
+<div class="seg" id="cs"><button data-v="0">A</button><button data-v="1">B</button></div>
+</div>
+
+<div class="card">
+<label for="txt" id="msglbl">Message</label>
+<input type="text" id="txt" maxlength="150" placeholder="type here" autocomplete="off">
+<button type="button" id="snd" class="sendbtn">Send</button>
+<div class="rv"><span id="winfo">&nbsp;</span><span id="fit">&nbsp;</span></div>
+</div>
+
+<div class="card">
+<label id="pl">Panel layout</label>
+<div class="half">
+<div><div class="rv" style="margin:0 0 6px"><span>ACROSS</span></div>
+<div class="step"><button data-a="px-">&minus;</button><span id="pxv">1</span><button data-a="px+">+</button></div></div>
+<div><div class="rv" style="margin:0 0 6px"><span>DOWN</span></div>
+<div class="step"><button data-a="py-">&minus;</button><span id="pyv">1</span><button data-a="py+">+</button></div></div>
+</div>
+<div id="gridprev"></div><p class="hint" id="ordh">&nbsp;</p>
+<div class="sw"><span>Cable snakes back each row</span><button id="sw_serp">off</button></div>
+<div class="sw"><span>Chain starts at the right</span><button id="sw_right">off</button></div>
+<div class="sw"><span>Chain starts on the bottom row</span><button id="sw_below">off</button></div>
+<div class="sw"><span>Reverse whole order</span><button id="sw_rev">off</button></div>
+<div class="btns" style="margin-top:10px"><button id="ident" class="alt">Identify panels</button>
+<button id="ordrst" class="alt">Reset order</button></div>
+</div>
+
+<div class="card">
+<label for="fnt">Font</label>
+<select id="fnt"></select>
+<p class="hint" id="fnth">&nbsp;</p>
+</div>
+
+<div class="card">
+<label>Text height</label><div class="seg" id="sz">
+<button data-v="0">Fit</button><button data-v="8">8</button><button data-v="11">11</button>
+<button data-v="16">16</button><button data-v="24">24</button><button data-v="30">30</button></div>
+<div class="ss"><button id="szm" aria-label="smaller">&minus;</button>
+<input type="range" id="szr" min="3" max="64" step="1">
+<button id="szp" aria-label="bigger">+</button></div>
+<p class="hint" id="szh">&nbsp;</p>
+</div>
+
+<div class="card">
+<label>Text position</label>
+<div class="seg" id="ypos">
+<button id="yup">&#9650; Up</button><button id="ydn">&#9660; Down</button><button id="yct">Centre</button></div>
+<p class="hint" id="yh">&nbsp;</p>
+</div>
+
+<div class="card"><label>Mode</label><div class="seg" id="md">
+<button data-v="0">Auto</button><button data-v="1">Static</button><button data-v="2">Scroll</button></div></div>
+
+<div class="card"><label for="spd">Scroll speed</label>
+<input type="range" id="spd" min="10" max="490" step="5">
+<div class="rv"><span>slower</span><span id="spdv"></span><span>faster</span></div></div>
+
+<div class="card"><label for="br" id="brl">Brightness</label>
+<input type="range" id="br" min="1" max="100">
+<div class="rv"><span>1%</span><span id="brv"></span><span>100%</span></div></div>
+
+<div class="card"><div class="adv" id="advt">&#9656; Advanced</div><div id="panel">
+<label for="spi" style="margin-top:14px">Receiver SPI clock</label>
+<input type="range" id="spi" min="1" max="20">
+<div class="rv"><span>1 MHz</span><span id="spiv"></span><span>20 MHz</span></div>
+<pre id="st" style="margin-top:12px"></pre></div></div>
+</div>
+
+<div class="card btns">
+<button id="resend">Resend</button><button id="sav" class="pri">Save all</button>
+</div>
+
+<script>
+var D=[],sel=-2,CH=0,tmr={};
+var LH=['A and B are two separate displays','One display: A on the left, B on the right',
+ 'One display: A on top, B underneath','B repeats exactly what A shows'];
+var FONTS=[];
+function q(i){return document.getElementById(i)}
+function cur(){ if(sel===-1) return D.length?D[0]:null;
+ for(var i=0;i<D.length;i++) if(D[i].i===sel) return D[i]; return null }
+function send(p){fetch('/set?dev='+sel+'&ch='+CH+'&'+p)
+ .then(function(r){return r.json()}).then(draw)
+ .catch(function(){q('dot').className='dot off'})}
+function lazy(k,f,ms){clearTimeout(tmr[k]);tmr[k]=setTimeout(function(){send(f())},ms)}
+function seg(id,v){var b=q(id).getElementsByTagName('button');
+ for(var i=0;i<b.length;i++)b[i].className=(b[i].getAttribute('data-v')==''+v)?'on':''}
+function surfH0(d){return 16*(d.link==0?d.c[CH].py:(d.link==2?d.c[0].py+d.c[1].py:d.c[0].py))}
+function surfH(d,ss){var h=surfH0(d);return ss.szpx?ss.szpx:(h>2?h-2:h)}
+// Text height in pixels. Fit = fill the display leaving one dark row top and bottom.
+// SZ.until holds the value just tapped for a moment, so a reply to an earlier
+// tap cannot snap the slider back while the next one is on its way.
+var SZ={v:0,chh:32,until:0,cur:0};
+function sizeui(px,mp,chh){SZ.chh=chh;SZ.cur=px?px:mp;
+ if(Date.now()<SZ.until)return;
+ var r=q('szr');r.max=Math.max(chh,8);r.value=SZ.cur;seg('sz',px);
+ q('szh').textContent=px?px+' px tall':'Fit: '+mp+' px tall, one blank row above and below'}
+function szset(v){SZ.v=v;SZ.until=Date.now()+700;q('szr').value=v;seg('sz',v);
+ q('szh').textContent=v+' px tall';
+ lazy('szpx',function(){return 'szpx='+v},120)}
+function szstep(d){var b=Date.now()<SZ.until?SZ.v:SZ.cur;
+ szset(Math.max(3,Math.min(Math.max(SZ.chh,8),b+d)))}
+q('szr').oninput=function(){szset(+this.value)};
+// Press and hold repeats, so ten rows is one long press, not ten taps.
+function holdbtn(id,fn){var el=q(id),t=0,iv=0;
+ function stop(){clearTimeout(t);clearInterval(iv)}
+ el.onpointerdown=function(e){e.preventDefault();fn();
+  t=setTimeout(function(){iv=setInterval(fn,110)},450)};
+ el.onpointerup=stop;el.onpointerleave=stop;el.onpointercancel=stop}
+holdbtn('szm',function(){szstep(-1)});holdbtn('szp',function(){szstep(1)});
+// Text position: whole LED rows, relative so quick taps are never lost.
+function yui(y){q('yh').textContent=y===0?'centred':
+ Math.abs(y)+(Math.abs(y)===1?' row ':' rows ')+(y>0?'down':'up')+' from centre'}
+holdbtn('yup',function(){send('ydy=-1')});holdbtn('ydn',function(){send('ydy=1')});
+q('yct').onclick=function(){send('yoff=0')};
+function sw(id,v){var b=q(id);b.className=v?'on':'';b.textContent=v?'on':'off'}
+// The order comes from the firmware, not from a second copy of the
+// cable-path formula here, so the preview cannot disagree with the panels.
+var SEL=0;
+function gridHTML(cc,L){var px=cc.px,py=cc.py,o=cc.ord||[],h='<table class="grid">';
+ for(var gy=0;gy<py;gy++){h+='<tr>';for(var gx=0;gx<px;gx++){
+  var m=(o[gy*px+gx]|0)+1;
+  h+='<td data-m="'+m+'"'+(SEL===m?' class="sel"':'')+'>'+L+m+'</td>'}h+='</tr>'}
+ return h+'</table>'}
+function ordHint(cc){
+ if(SEL)return 'now tap where panel '+SEL+' should go';
+ return (cc.custom?'custom order':'cable path order')+
+        ' - tap two panels to swap them';}
+function devList(){var h='';
+ h+='<button class="dev'+(sel===-1?' on':'')+'" data-i="-1">'+
+    '<span class="dot"></span><span class="nm">ALL DEVICES</span>'+
+    '<span class="mt">'+D.length+'</span></button>';
+ for(var k=0;k<D.length;k++){var d=D[k];
+  h+='<button class="dev'+(sel===d.i?' on':'')+'" data-i="'+d.i+'">'+
+     '<span class="dot'+(d.on?'':' off')+'"></span>'+
+     '<span class="nm">'+d.name+'</span><span class="mt">A '+d.c[0].px+'x'+d.c[0].py+
+     '  B '+d.c[1].px+'x'+d.c[1].py+'  '+d.mac.slice(9)+'</span></button>'}
+ if(!D.length) h+='<p class="hint">no receivers yet &mdash; power them on, they appear by themselves</p>';
+ return h}
+function draw(j){
+ D=j.devs;q('dot').className='dot';
+ var on=0;for(var k=0;k<D.length;k++) if(D[k].on) on++;
+ q('sub').textContent=D.length+' receiver(s), '+on+' online  |  up '+j.up+'s';
+ q('devs').innerHTML=devList();
+ var d=cur();
+ q('ctl').className=(sel===-2||!d)?'off':'';
+ if(!d)return;
+ var cc=d.c[CH], si=d.link?0:CH, ss=d.s[si], L='AB'.charAt(CH);
+ if(document.activeElement!==q('nm'))  q('nm').value=(sel===-1?'':d.name);
+ if(document.activeElement!==q('txt')&&!dirty) q('txt').value=ss.text;
+ seg('lk',d.link);seg('cs',CH);
+ q('lkh').textContent=LH[d.link];
+ q('msglbl').textContent=d.link?'Message (A + B joined)':'Message - channel '+L;
+ q('pl').textContent='Panel layout - channel '+L;
+ q('brl').textContent='Brightness - channel '+L;
+ q('winfo').textContent=ss.text.length+' chars';
+ q('fit').textContent=sel===-1?'applies to all':
+   (d.sent>3&&d.ack===0?'NOT REACHING RECEIVER':(d.on?'online':'offline'));
+ q('pxv').textContent=cc.px;q('pyv').textContent=cc.py;
+ q('gridprev').innerHTML=gridHTML(cc,L);q('ordh').textContent=ordHint(cc);
+ sw('sw_serp',cc.serp);sw('sw_right',cc.right);sw('sw_below',cc.below);sw('sw_rev',cc.rev);
+ q('ident').textContent=d.ident?'Stop identify':'Identify panels';
+ sizeui(ss.szpx,surfH(d,ss),surfH0(d));yui(ss.yoff);seg('md',ss.mode);
+ if(FONTS.length){q('fnt').value=ss.font;fonthint(d,ss)}
+ q('spd').value=500-ss.speed;q('spdv').textContent=ss.speed+' ms/step';
+ q('br').value=cc.bright;q('brv').textContent=cc.bright+'%';
+ q('spi').value=d.spi;q('spiv').textContent=d.spi+' MHz';
+ q('st').textContent='mac     '+d.mac+'\nA       '+cc.px+'x'+cc.py+' panels ('+
+  (32*d.c[0].px)+'x'+(16*d.c[0].py)+' px)\nB       '+d.c[1].px+'x'+d.c[1].py+' panels ('+
+  (32*d.c[1].px)+'x'+(16*d.c[1].py)+' px)\nsent    '+d.sent+'\nacked   '+d.ack+
+  '\nfailed  '+d.fail+'\nrx up   '+d.rxup+'s'}
+q('devs').onclick=function(e){var b=e.target.closest('.dev');if(!b)return;
+ discard();sel=parseInt(b.getAttribute('data-i'));poll()};
+q('cs').onclick=function(e){if(e.target.tagName!=='BUTTON')return;
+ discard();CH=parseInt(e.target.getAttribute('data-v'),10);seg('cs',CH);draw({devs:D,up:0})};
+q('lk').onclick=function(e){if(e.target.tagName!=='BUTTON')return;
+ send('link='+e.target.getAttribute('data-v'))};
+q('nm').oninput=function(){lazy('n',function(){return 'name='+encodeURIComponent(q('nm').value)},400)};
+// The two things that silently bite: a font taller than the wall gets cut
+// off, and the digits-only fonts draw nothing at all for letters. Warn
+// here, before anything is pushed to a receiver.
+function fonthint(d,ss){
+ var f=FONTS[ss.font];if(!f){q('fnth').textContent='';return}
+ var px=surfH0(d),mp=surfH(d,ss);
+ var msg=[];
+ if(mp>px)msg.push(mp+' px tall, display is '+px+' px - will be cut off');
+ else if(mp*2<f.h)msg.push('drawn at '+mp+' px, under half its '+f.h+' px design - may be hard to read');
+ var bad='',t=q('txt').value;
+ for(var i=0;i<t.length;i++){var cc=t.charCodeAt(i);if(cc===32)continue;
+  if(cc<f.f||cc>=f.f+f.c){if(bad.indexOf(t.charAt(i))<0)bad+=t.charAt(i)}}
+ if(bad)msg.push('no glyph in this font for: '+bad);
+ if(msg.length){q('fnth').className='hint warn';q('fnth').textContent=msg.join('  -  ')}
+ else{q('fnth').className='hint';
+  q('fnth').textContent='text '+mp+' px tall'+(f.f===48?', digits 0-9 and : only':'')}}
+q('fnt').onchange=function(){send('font='+q('fnt').value)};
+var dirty=false;
+function discard(){dirty=false;q('snd').className='sendbtn';q('snd').textContent='Send'}
+function sendText(){discard();
+ send('text='+encodeURIComponent(q('txt').value))}
+q('snd').onclick=sendText;
+q('txt').onkeydown=function(e){if(e.key==='Enter'){e.preventDefault();sendText()}};
+q('txt').oninput=function(){dirty=true;q('snd').className='sendbtn dirty';q('snd').textContent='Send (not sent yet)';};
+['sz','md'].forEach(function(id){q(id).onclick=function(e){
+ if(e.target.tagName!=='BUTTON')return;var v=e.target.getAttribute('data-v');
+ seg(id,v);send((id==='sz'?'szpx=':'mode=')+v)}});
+document.querySelectorAll('.step button').forEach(function(b){b.onclick=function(){
+ var d=cur();if(!d)return;var cc=d.c[CH],a=b.getAttribute('data-a'),px=cc.px,py=cc.py;
+ if(a==='px+')px++;if(a==='px-')px--;if(a==='py+')py++;if(a==='py-')py--;
+ send('px='+px+'&py='+py)}});
+[['sw_serp','serp'],['sw_right','right'],['sw_below','below'],['sw_rev','rev']]
+ .forEach(function(p){q(p[0]).onclick=function(){var d=cur();if(!d)return;
+  send(p[1]+'='+(d.c[CH][p[1]]?0:1))}});
+// Identify makes every physical panel show its OWN chain number whatever
+// the order says, so: run identify, read the wall, then tap cells here until
+// this grid matches what the wall shows.
+q('gridprev').onclick=function(e){
+ var td=e.target;while(td&&td.tagName!=='TD')td=td.parentNode;
+ if(!td)return;
+ var m=parseInt(td.getAttribute('data-m'),10);
+ if(!SEL||SEL===m){SEL=(SEL===m?0:m);poll();return}
+ var a=SEL;SEL=0;send('swap='+a+','+m)};
+q('ordrst').onclick=function(){SEL=0;send('ordreset=1')};
+q('ident').onclick=function(){var d=cur();if(!d)return;send('ident='+(d.ident?0:1))};
+q('spd').oninput=function(){var v=500-q('spd').value;q('spdv').textContent=v+' ms/step';
+ lazy('s',function(){return 'speed='+(500-q('spd').value)},120)};
+q('br').oninput=function(){q('brv').textContent=q('br').value+'%';
+ lazy('b',function(){return 'bright='+q('br').value},120)};
+q('spi').oninput=function(){q('spiv').textContent=q('spi').value+' MHz';
+ lazy('f',function(){return 'spi='+q('spi').value},250)};
+q('disc').onclick=function(){fetch('/discover').then(function(r){return r.json()}).then(draw)};
+q('forget').onclick=function(){if(sel<0)return;
+ fetch('/forget?dev='+sel).then(function(r){return r.json()}).then(function(j){sel=-2;draw(j)})};
+q('resend').onclick=function(){fetch('/push?dev='+sel).then(function(r){return r.json()}).then(draw)};
+q('sav').onclick=function(){fetch('/save').then(function(){var b=q('sav'),o=b.textContent;
+ b.textContent='Saved';setTimeout(function(){b.textContent=o},1200)})};
+q('advt').onclick=function(){var p=q('panel'),o=p.style.display==='block';
+ p.style.display=o?'none':'block';q('advt').innerHTML=(o?'&#9656;':'&#9662;')+' Advanced'};
+function poll(){var a=document.activeElement;
+ if(a===q('txt')||a===q('nm'))return;
+ fetch('/devs').then(function(r){return r.json()}).then(draw)
+ .catch(function(){q('dot').className='dot off';q('sub').textContent='no connection'})}
+fetch('/fonts').then(function(r){return r.json()}).then(function(a){FONTS=a;
+ var h='';for(var i=0;i<a.length;i++)h+='<option value="'+i+'">'+a[i].n+'  ('+a[i].h+' px'+(a[i].f===48?', digits':'')+')</option>';
+ q('fnt').innerHTML=h;poll()}).catch(function(){});
+poll(); setInterval(poll,2000);
+</script></body></html>)HTML";
