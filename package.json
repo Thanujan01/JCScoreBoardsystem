@@ -10,7 +10,8 @@
     "build:live": "vite build --mode live",
     "build:editor": "vite build --mode editor",
     "preview": "vite preview --host",
-    "check:firebase": "node scripts/check-firebase.mjs"
+    "check:firebase": "node scripts/check-firebase.mjs",
+    "check:esp32": "node scripts/esp32-sync.mjs --check"
   },
   "dependencies": {
     "@fontsource/barlow": "^5.3.1",
