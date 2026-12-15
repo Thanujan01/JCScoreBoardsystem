@@ -65,3 +65,53 @@ test('the 19 field names match the web app, in order', () => {
   assert.equal(defines(read(PROTO)).FIELD_COUNT, 19);
   assert.equal(hardwareFields(fresh()).length, 19);
 });
+
+// ---- cabinet table (Esp32/RX_panel/cabinet.h) ----
+function cabinets() {
+  const text = read('Esp32/RX_panel/cabinet.h');
+  const rows = [];
+  for (const block of text.split(/^#(?:el)?if\s+CAB_PRESET\s*==\s*/m).slice(1)) {
+    const get = (key) => new RegExp(`#define\\s+${key}\\s+("[^"]*"|\\d+)`).exec(block)?.[1];
+    rows.push({
+      preset: Number(/^\d+/.exec(block)[0]),
+      id: get('CAB_ID')?.replace(/"/g, ''),
+      name: get('CAB_NAME')?.replace(/"/g, ''),
+      field: Number(get('CAB_FIELD')),
+      px: Number(get('CAB_PX')),
+      py: Number(get('CAB_PY')),
+    });
+  }
+  return rows;
+}
+
+test('there are 19 cabinets with unique short ids and names', () => {
+  const rows = cabinets();
+  assert.equal(rows.length, 19);
+  assert.deepEqual(rows.map((r) => r.preset), Array.from({ length: 19 }, (_, i) => i + 1));
+  assert.equal(new Set(rows.map((r) => r.id)).size, 19);
+  for (const r of rows) {
+    assert.match(r.id, /^[A-Z0-9]{1,7}$/, `id ${r.id}`);
+    assert.ok(r.name && r.name.length <= 15, `name ${r.name}`);
+  }
+});
+
+test('each of the 19 score values is shown by exactly one cabinet', () => {
+  const fields = cabinets().map((r) => r.field).sort((a, b) => a - b);
+  assert.deepEqual(fields, Array.from({ length: 19 }, (_, i) => i + 1));
+});
+
+test('the cabinet grids add up to the 154 panels of the real board', () => {
+  const rows = cabinets();
+  for (const r of rows) assert.ok(r.px * r.py >= 1 && r.px * r.py <= 32, r.id);
+  assert.equal(rows.reduce((sum, r) => sum + r.px * r.py, 0), 154);
+});
+
+test('the receiver reads its identity from cabinet.h and not from the radio', () => {
+  const ino = read('Esp32/RX_panel/RX_panel.ino');
+  assert.match(ino, /#include "cabinet\.h"/);
+  assert.match(ino, /#include "proto\.h"/);
+  assert.doesNotMatch(ino, /typedef struct __attribute__\(\(packed\)\) \{\s*uint8_t\s+magic/);
+  assert.match(ino, /strncpy\(m\.id, CAB_ID/);
+  assert.doesNotMatch(ino, /strncpy\(nodeName, m\.name/);
+  assert.doesNotMatch(ino, /getString\("name", nodeName/);
+});

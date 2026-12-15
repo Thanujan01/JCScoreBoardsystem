@@ -59,7 +59,8 @@
 /* =====================================================================
    1. CONFIGURATION
    ===================================================================== */
-#define NCH        2           // number of output channels
+#include "proto.h"      // radio protocol v7, same file in every sketch
+#include "cabinet.h"    // WHO THIS BOARD IS: set CAB_PRESET there
 
 struct Pins { int oe, a, b, clk, lat, data; };
 static const Pins PINS[NCH] = {
@@ -70,7 +71,6 @@ static const Pins PINS[NCH] = {
 #define PANEL_W    32
 #define PANEL_H    16
 #define SCAN        4
-#define MAX_PANELS 32          // per channel
 
 // Measured on your panel. Do not change without retesting.
 #define OE_ON_HIGH          1
@@ -80,41 +80,16 @@ static const Pins PINS[NCH] = {
 #define SECTION_HIGH_FIRST  1
 #define COLBLOCK_OUTER      1
 
-// This receiver runs NO access point. The transmitter joins a router for
-// internet access, and the router decides the radio channel. ESPNOW_CHANNEL
-// is only where a new board starts: if the transmitter is not heard, the
-// receiver tries the other channels until it finds it.
-#define ESPNOW_CHANNEL 1
-#define TX_SILENT_MS   10000     // no transmitter for this long: start looking
-#define HOP_MS         1300      // listen on each channel (TX calls every 1000)
+// This receiver runs NO access point. The radio board sits on one fixed
+// channel (ESPNOW_CHANNEL in proto.h) and never leaves it, so a receiver
+// normally finds it at once. If it is not heard, the receiver tries the other
+// channels until it is.
+#define TX_SILENT_MS   10000     // no radio board for this long: start looking
+#define HOP_MS         1300      // listen on each channel (radio board calls every 1000)
 
-/* ---------------------------------------------------------------------
-   ESP-NOW PROTOCOL TYPES  --  these live up here on purpose.
-   The Arduino builder generates a prototype for every function in a .ino
-   and inserts them ALL before the first function definition, so any type
-   used in a signature must be declared above that point, or the build
-   fails with "'Msg' was not declared in this scope".
-   Must stay byte-identical to the same block in TX_dashboard.ino.
-   --------------------------------------------------------------------- */
-#define PROTO_MAGIC 0xA7
-#define PROTO_VER   6            // 6 = ... + pixel text height + row offset
-
-enum { MSG_ANNOUNCE = 1, MSG_DISCOVER = 2, MSG_STATE = 3, MSG_ACK = 4 };
-
-typedef struct __attribute__((packed)) {
-  uint8_t  magic, type, ver, flags;
-  uint8_t  ch;                   // which channel this packet describes
-  uint8_t  linkMode, spiMHz, ident;        // node level
-  char     name[16];                       // node level
-  uint8_t  px, py, serp, right, below, rev, bright;        // per channel
-  uint8_t  sizePx, modeSel, font;          // per surface; sizePx 0 = fit
-  int8_t   yOff;                           // per surface; rows from centre, + is down
-  uint8_t  custom;                         // per channel: ord[] was edited
-  uint8_t  ord[MAX_PANELS];                // per channel: grid cell -> module
-  uint16_t speed;
-  uint32_t uptime;
-  char     text[160];
-} Msg;
+// The Msg type and the protocol constants live in proto.h, included above
+// every function: the Arduino builder inserts generated prototypes before the
+// first function definition, so a type used in a signature must exist by then.
 
 // A received packet waiting for loop(). See onRecv().
 typedef struct { uint8_t mac[6]; Msg m; } RxItem;
@@ -195,7 +170,7 @@ static volatile uint32_t spiHz = 4000000UL;
 static int  spiMHz     = 4;
 static bool identifyOn = false;
 static int  selCh      = 0;         // channel the SERIAL console is editing
-static char nodeName[16] = "PANEL";  // set from the transmitter, kept in flash
+static const char nodeName[CAB_NAME_LEN] = CAB_NAME;   // set in cabinet.h, never from the radio
 
 
 /* =====================================================================
@@ -817,7 +792,7 @@ static void settingsLoad() {
     if (prefs.isKey(n))                      prefs.getString(n, s.msg, sizeof(s.msg));
     else if (i == 0 && prefs.isKey("msg"))   prefs.getString("msg", s.msg, sizeof(s.msg));
 
-    int gx = geti("px", i, 1), gy = geti("py", i, 1);   // read once:
+    int gx = geti("px", i, i == 0 ? CAB_PX : 1), gy = geti("py", i, i == 0 ? CAB_PY : 1);   // read once:
     c.panelsX    = constrain(gx, 1, MAX_PANELS);        // constrain() is a
     c.panelsY    = constrain(gy, 1, MAX_PANELS);        // macro, 3 evaluations
     if (c.panelsX * c.panelsY > MAX_PANELS) c.panelsX = c.panelsY = 1;
@@ -840,7 +815,6 @@ static void settingsLoad() {
       savedCustom[i] = (got > 0);
     }
   }
-  if (prefs.isKey("name")) prefs.getString("name", nodeName, sizeof(nodeName));
   int sp0  = geti("spi", 0, 4);
   spiMHz   = constrain(sp0, 1, 20);
   int lk   = prefs.getInt("link", 0);
@@ -871,7 +845,6 @@ static void settingsSave() {
     if (c.custom) prefs.putBytes(n, c.ord, c.nPanels);
     else          prefs.remove(n);
   }
-  prefs.putString("name", nodeName);
   prefs.putInt("spi0", spiMHz);
   prefs.putInt("link", linkMode);
   prefs.end();
@@ -926,6 +899,8 @@ static void fillMsg(Msg &m, uint8_t type, int ci) {
   m.magic = PROTO_MAGIC; m.type = type; m.ver = PROTO_VER;
   m.ch = ci;
   strncpy(m.name, nodeName, sizeof(m.name) - 1);
+  strncpy(m.id, CAB_ID, sizeof(m.id) - 1);
+  m.field = (ci == 0) ? CAB_FIELD : CAB_FIELD_B;
   m.linkMode = linkMode;
   m.spiMHz   = spiMHz;
   m.ident    = identifyOn;
@@ -958,8 +933,7 @@ static bool sameAsCurrent(const Msg &m) {
   if (m.ch > 1) return false;
   Chan &c = ch[m.ch];
   Surf &s = sf[surfIndexFor(m.ch)];
-  return strncmp(nodeName, m.name, sizeof(nodeName) - 1) == 0
-      && m.linkMode == linkMode && m.spiMHz == spiMHz
+  return m.linkMode == linkMode && m.spiMHz == spiMHz
       && (bool)m.ident == identifyOn
       && m.px == c.panelsX && m.py == c.panelsY
       && (bool)m.serp == c.serp && (bool)m.right == c.right
@@ -975,12 +949,11 @@ static bool sameAsCurrent(const Msg &m) {
 
 static void applyState(const Msg &m) {
   if (m.ch > 1) return;
+  // Addressed by MAC but owned by ID: a state for another cabinet is not ours.
+  if (m.id[0] && strncmp(m.id, CAB_ID, sizeof(m.id) - 1) != 0) return;
   if (sameAsCurrent(m)) return;           // nothing to do, do not disturb
 
   Chan &c = ch[m.ch];
-
-  if (m.name[0]) { strncpy(nodeName, m.name, sizeof(nodeName) - 1);
-                   nodeName[sizeof(nodeName) - 1] = 0; }
 
   // Node-level first: linkMode decides which surface this channel feeds,
   // so it must be settled before the surface fields are written.
@@ -1125,11 +1098,7 @@ static void handleLine(char *str) {
   Surf &s = sf[surfIndexFor(selCh)];
   if (str[0] == '/') {
     switch (str[1]) {
-      case 'n': { const char *t = str + 2; while (*t == ' ') t++;
-                  if (*t) { strncpy(nodeName, t, sizeof(nodeName) - 1);
-                            nodeName[sizeof(nodeName) - 1] = 0; settingsSave();
-                            for (int i = 0; i < NCH; i++) sendTo(BCAST, MSG_ANNOUNCE, i); }
-                  Serial.printf("[name %s]\n", nodeName); return; }
+      case 'n': Serial.printf("[id %s  name %s: set CAB_PRESET in cabinet.h]\n", CAB_ID, nodeName); return;
       case 'h': selCh = constrain(atoi(str + 2), 0, NCH - 1);
                 Serial.printf("[editing channel %c]\n", 'A' + selCh); return;
       case 'l': linkMode = constrain(atoi(str + 2), 0, 3);
