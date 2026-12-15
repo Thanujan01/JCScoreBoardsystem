@@ -165,3 +165,110 @@ test('a score with the wrong number of values or an old sequence is ignored', ()
   assert.match(link, /size\(\) != FIELD_COUNT/);
   assert.match(link, /seq < lastSeq/);
 });
+
+// ---- gateway board (Esp32/Gateway) ----
+import { hardwareBody } from '../src/live/hardware.js';
+
+const gatewaySource = () => ['Gateway.ino', 'link.h', 'match.h', 'net.h']
+  .map((f) => read(`Esp32/Gateway/${f}`)).join('\n');
+
+test('the web app sends a sequence number then the 19 values the gateway reads', () => {
+  const lines = hardwareBody(7, fresh()).split('\n');
+  assert.equal(lines.length, 1 + 19);
+  assert.match(lines[0], /^\d+$/);
+  const match = read('Esp32/Gateway/match.h');
+  assert.match(match, /for \(int f = 0; f < FIELD_COUNT; f\+\+\)/);
+  assert.match(match, /Ed25519::verify/);
+});
+
+test('the gateway sends every command the radio board understands', () => {
+  const link = read('Esp32/Gateway/link.h') + read('Esp32/Gateway/match.h') + read('Esp32/Gateway/Gateway.ino');
+  for (const cmd of GATEWAY_TO_RADIO()) {
+    assert.match(link, new RegExp(`\\["cmd"\\]\\s*=\\s*"${cmd}"`), `gateway never sends "${cmd}"`);
+  }
+});
+
+test('the gateway understands every message the radio board sends', () => {
+  const link = read('Esp32/Gateway/link.h');
+  for (const t of RADIO_TO_GATEWAY()) {
+    assert.match(link, new RegExp(`strcmp\\(t, "${t}"\\)`), `gateway ignores "${t}"`);
+  }
+});
+
+test('secrets stay out of git and the example has no credentials', () => {
+  const tracked = spawnSync('git', ['ls-files'], { encoding: 'utf8' }).stdout.split('\n');
+  assert.ok(!tracked.some((f) => f.endsWith('/secrets.h')), 'a secrets.h is tracked');
+  assert.match(read('.gitignore'), /secrets\.h/);
+  const example = read('Esp32/Gateway/secrets.example.h');
+  assert.match(example, /#define MQTT_USER_DEFAULT\s+""/);
+  assert.match(example, /#define MQTT_PASS_DEFAULT\s+""/);
+  assert.match(example, /#define MQTT_HOST_DEFAULT\s+"broker\.hivemq\.com"/);
+});
+
+test('the gateway subscribes to the topic the web app publishes on', () => {
+  assert.match(read('Esp32/Gateway/match.h'), /MQTT_PREFIX\s+"jcsb\/v1\/"/);
+  assert.match(read('src/live/useLive.js'), /'jcsb\/v1'/);
+  assert.match(read('Esp32/Gateway/match.h'), /\/hw/);
+});
+
+test('the gateway routes the dashboard needs are all registered', () => {
+  const ino = read('Esp32/Gateway/Gateway.ino');
+  for (const route of ['/', '/devs', '/fonts', '/set', '/scan', '/wifi', '/forgetnet', '/mode',
+                       '/discover', '/push', '/forget', '/save']) {
+    assert.match(ino, new RegExp(`server\\.on\\("${route}"`), `route ${route}`);
+  }
+});
+
+test('the gateway tells the radio board it restarted and asks for its state', () => {
+  const src = gatewaySource();
+  assert.match(src, /\["cmd"\]\s*=\s*"hello"/);
+  assert.match(src, /strcmp\(t, "ready"\)/);
+});
+
+test('a new match code makes the next score reset the radio board sequence', () => {
+  assert.match(read('Esp32/Gateway/match.h'), /\["new"\]/);
+});
+
+// ---- dashboard page (Esp32/Gateway/web_gw.h) ----
+const gwPage = () => read('Esp32/Gateway/web_gw.h');
+
+test('the page lists the same 19 score fields as proto.h, after "Typed message"', () => {
+  const m = gwPage().match(/var FIELDS=\[([^\]]*)\]/);
+  assert.ok(m, 'no FIELDS array');
+  const names = [...m[1].matchAll(/'([^']*)'/g)].map((x) => x[1]);
+  assert.equal(names[0], 'Typed message');
+  assert.deepEqual(names.slice(1), FIELDS);
+});
+
+test('the page addresses cabinets by id, never by list position', () => {
+  const page = gwPage();
+  assert.ok(!/[?&]dev=/.test(page), 'page still uses dev=');
+  assert.match(page, /\/set\?id=/);
+  assert.match(page, /\/forget\?id=/);
+  assert.match(page, /\/push\?id=/);
+});
+
+test('the page loads nothing from the internet', () => {
+  assert.ok(!/(src|href)\s*=\s*["']https?:/i.test(gwPage()));
+  assert.ok(!/url\(\s*["']?https?:/i.test(gwPage()));
+});
+
+test('the page shows a read-only "shows" label and hides the typed box unless the field is 0', () => {
+  const page = gwPage();
+  assert.match(page, /id="shows"/);
+  assert.match(page, /\.f\|\|\[0,0\]|d\.f\[/);
+  assert.match(page, /txtcard/);
+});
+
+test('the page warns about a duplicate id, an unreachable radio board, and a full table', () => {
+  const page = gwPage();
+  assert.match(page, /d\.dup/);
+  assert.match(page, /radio\.ok/);
+  assert.match(page, /radio\.full/);
+});
+
+test('the page switches mode with POST /mode and does not use the old /online route', () => {
+  const page = gwPage();
+  assert.match(page, /post\('\/mode'/);
+  assert.ok(!page.includes("'/online'"));
+});
