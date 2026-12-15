@@ -10,7 +10,9 @@ Needs Node 20.19 or newer.
 npm install
 npm run dev       # prints a Local and a Network address
 npm test          # scoring rules and message signing
-npm run build     # static site in dist/
+npm run build     # both pages in dist/
+npm run build:live    # viewer only, in dist-live/
+npm run build:editor  # scorer only, in dist-editor/
 ```
 
 ## Pages
@@ -21,6 +23,8 @@ npm run build     # static site in dist/
 | `/editor.html` | Scorers | Username and password, scoring controls and the board |
 | `/live.html` | Old links | Same as `/` |
 
+On the separate scorer site, its bare address opens the sign in page too.
+
 Both addresses are permanent. The scorer records the match code in Firestore (`liveScores/current`, public to read), and the public page and the LED transmitter look it up there.
 
 ## Scorer account
@@ -29,12 +33,24 @@ In Firebase Console > Authentication > Users, add the user `jaffnacollege@jcsb.a
 
 Several devices can score at once. If two enter the same ball, the second is refused with a warning.
 
-## Put it online
+## Put it online: two separate sites
 
-1. `npm run build`
-2. Netlify > your site > **Deploys**, drag the `dist` folder into the upload box.
+The viewer and the scorer are two Netlify sites built from this one repository. They share nothing except Firebase and the HiveMQ broker, so the score entered on the scorer site appears on the viewer site.
 
-With your own domain, add it in Netlify under **Domain management**, set `VITE_PUBLIC_URL=https://your-domain` in `.env`, and build and upload again so **Share** shows it.
+| | Viewer site | Scorer site |
+|---|---|---|
+| Netlify build command | `npm run build:live` | `npm run build:editor` |
+| Publish directory | `dist-live` | `dist-editor` |
+| Opens at | `https://viewer-name.netlify.app` | `https://scorer-name.netlify.app` (the sign in page) |
+| Environment variables | `VITE_FIREBASE_PROJECT_ID` | all six `VITE_FIREBASE_*` and `VITE_PUBLIC_URL` |
+
+For each site: Netlify > Add new site > Import from Git > choose this repository > fill in the build command and publish directory above > add the variables (Site configuration > Environment variables, **Import from a .env file** works) > Deploy.
+
+`VITE_PUBLIC_URL` on the scorer site is the viewer site's address, for example `https://viewer-name.netlify.app`. The scorer's **Share** and **Live page** buttons use it. Without it they point back at the scorer site.
+
+To keep one site with both pages, use `npm run build` and publish `dist`.
+
+A custom domain is added under Netlify > Domain management, and `VITE_PUBLIC_URL` is changed to match.
 
 ## Match day
 

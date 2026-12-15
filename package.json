@@ -5,9 +5,11 @@
   "type": "module",
   "scripts": {
     "dev": "vite --host",
-    "build": "vite build",
-    "preview": "vite preview --host",
     "test": "node --test",
+    "build": "vite build",
+    "build:live": "vite build --mode live",
+    "build:editor": "vite build --mode editor",
+    "preview": "vite preview --host",
     "check:firebase": "node scripts/check-firebase.mjs"
   },
   "dependencies": {
