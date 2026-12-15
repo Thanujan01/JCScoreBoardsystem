@@ -52,6 +52,31 @@ To keep one site with both pages, use `npm run build` and publish `dist`.
 
 A custom domain is added under Netlify > Domain management, and `VITE_PUBLIC_URL` is changed to match.
 
+## Scoreboard hardware (two S3 boards + 19 cabinets)
+
+See `Esp32/Smart_P10.md` section 13.
+
+| Board | Sketch | Libraries |
+|---|---|---|
+| ESP32-S3 "gateway" | `Esp32/Gateway/Gateway.ino` | ArduinoJson v7, PubSubClient, Crypto |
+| ESP32-S3 "radio" | `Esp32/Radio/Radio.ino` | ArduinoJson v7 |
+| 19 ESP32 dev modules | `Esp32/RX_panel/RX_panel.ino` | (see its header) |
+
+**Wire the two S3 boards** (cross TX and RX, and join GND): gateway GPIO17 to radio GPIO16,
+gateway GPIO16 to radio GPIO17, GND to GND.
+
+**Flash each cabinet:** set `#define CAB_PRESET n` at the top of `Esp32/RX_panel/cabinet.h`
+(1 Total, 2 Wickets, 3 Extras, 4 Batsman 1 name, 5 Batsman 1 runs, 6 Batsman 2 name,
+7 Batsman 2 runs, 8 Innings overs, 9 Day overs, 10 Bowler name, 11 Bowler overs, 12 Bowler runs,
+13 Bowler wickets, 14 Team 1 name, 15 Team 2 name, 16 Team 1 1st inns, 17 Team 1 2nd inns,
+18 Team 2 1st inns, 19 Team 2 2nd inns) and flash. Do one number per board.
+
+**Order:** flash the radio board, then the gateway, then the cabinets. Join `P10-CONTROL`, open
+`http://192.168.4.1`, add the router, press Online. Hold BOOT 3 s on the gateway to switch
+Online/Offline. Copy `Esp32/Gateway/secrets.example.h` to `secrets.h` first if you use a private broker.
+
+**Not yet compiled or run on real boards.** `npm test` checks the files against each other only.
+
 ## Match day
 
 1. Open the app on the scorer's device.

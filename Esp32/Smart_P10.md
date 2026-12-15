@@ -1125,3 +1125,42 @@ web app -> HiveMQ topic jcsb/v1/<match code>/hw -> TX (router Wi-Fi) -> ESP-NOW 
 * **Settings:** after a restart the TX's saved copy wins over the receivers'.
 * Originals from before these changes are in `original/`.
 * **Not yet tested on hardware.** Both sketches compile on core 2.0.17.
+
+---
+
+## 13. Two-board transmitter and ID-based cabinets (protocol v7)
+
+The v6 single transmitter (`original/single_board_v6/`) did Wi-Fi, MQTT, the
+setup page and ESP-NOW on one chip, so ESP-NOW had to follow the router's
+channel. v7 splits the work, in the style of the Home Automation system:
+
+```
+web app -> HiveMQ -> GATEWAY (S3) --UART 460800--> RADIO (S3) --ESP-NOW ch 1--> 19 cabinets
+                     Wi-Fi, match, signature,       cabinet table, settings,     ESP32 dev modules
+                     dashboard, Online/Offline      last score, re-push          drive the P10 panels
+```
+
+| Part | Folder | Owns |
+|---|---|---|
+| Gateway board | `Gateway/` | AP `P10-CONTROL` (always), router, Firestore match lookup, MQTT, Ed25519 check, dashboard |
+| Radio board | `Radio/` | ESP-NOW on channel 1 only, cabinets by ID, settings and last score in flash |
+| Cabinet | `RX_panel/` | one P10 cabinet: ID, name, shown field and first grid set in `cabinet.h` |
+| Shared | `shared/` | `proto.h`, `fonts.h`; `npm run check:esp32` fails if a copy differs |
+
+* **Identity:** a cabinet is its ID (`TOTAL`, `BOWLN`, ...; 1-7 characters), not its MAC.
+  Replacing a dead board with one flashed with the same `CAB_PRESET` takes over the slot.
+* **Fixed channel:** the radio board never joins Wi-Fi, so ESP-NOW stays on channel 1.
+* **Packet:** 243 bytes (`Msg`, protocol 7). All receivers and the radio board must be
+  reflashed together; a v6 packet is ignored.
+* **The shown score field is fixed in the cabinet's code**, so the dashboard shows it
+  read-only. The typed-message box appears only when the field is 0.
+* **Failure behaviour:** gateway or internet down: the radio board keeps the last score and
+  re-pushes it every 15 s. Radio board down: panels keep what they last drew. A restarted
+  cabinet is sent its state within one announce (3 s).
+* **UART:** one JSON object per line, longest accepted line 1536 bytes (`LINK_LINE_MAX`).
+  Messages are listed in `shared/proto.h`.
+* **Credentials:** copy `Gateway/secrets.example.h` to `secrets.h` (git-ignored). Without
+  it the public broker is used and the dashboard password is made from the board's own
+  address and printed on the serial monitor at 115200.
+* **Not yet compiled or run on hardware.** The tests in `test/esp32.test.js` check the
+  files against each other (sizes, names, commands, routes), not against a compiler.
