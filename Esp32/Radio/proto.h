@@ -24,6 +24,12 @@
 #define CAB_NAME_LEN   16      // 15 characters and the terminator
 #define FIELD_COUNT    19      // score values, numbered 1..19 (0 = typed text)
 #define FIELD_LEN      41      // longest value, with the terminator
+#define MAX_CAB        19      // cabinets the radio board keeps
+#define OFFLINE_MS     8000    // no packet for this long: cabinet is offline
+#define HEARTBEAT_MS   3000    // cabinets announce this often
+#define REPUSH_MS      15000   // radio board re-sends the state this often
+#define LINK_BAUD      460800  // UART between gateway and radio board
+#define LINK_LINE_MAX  1536    // longest JSON line, with the terminator
 
 enum { MSG_ANNOUNCE = 1, MSG_DISCOVER = 2, MSG_STATE = 3, MSG_ACK = 4 };
 

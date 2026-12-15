@@ -4,7 +4,10 @@ import { copyFileSync, existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 
 const root = join(import.meta.dirname, '..', 'Esp32');
-const SHARED = [['shared/proto.h', ['RX_panel', 'Radio', 'Gateway']]];
+const SHARED = [
+  ['shared/proto.h', ['RX_panel', 'Radio', 'Gateway']],
+  ['shared/fonts.h', ['RX_panel', 'Radio', 'Gateway']],
+];
 const check = process.argv.includes('--check');
 let bad = 0;
 

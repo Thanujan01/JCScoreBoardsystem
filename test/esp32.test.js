@@ -115,3 +115,53 @@ test('the receiver reads its identity from cabinet.h and not from the radio', ()
   assert.doesNotMatch(ino, /strncpy\(nodeName, m\.name/);
   assert.doesNotMatch(ino, /getString\("name", nodeName/);
 });
+
+// ---- radio board (Esp32/Radio) ----
+const fromComment = (label) => {
+  const m = new RegExp(`${label}:\\s*([a-z ]+)`).exec(read(PROTO));
+  return m[1].trim().split(/\s+/);
+};
+const GATEWAY_TO_RADIO = () => fromComment('gateway to radio');
+const RADIO_TO_GATEWAY = () => fromComment('radio to gateway');
+
+test('the radio board handles every gateway command', () => {
+  const radio = read('Esp32/Radio/Radio.ino') + read('Esp32/Radio/uartlink.h');
+  assert.deepEqual(GATEWAY_TO_RADIO(), ['score', 'set', 'push', 'forget', 'discover', 'save', 'hello']);
+  for (const cmd of GATEWAY_TO_RADIO()) {
+    assert.match(radio, new RegExp(`strcmp\\(cmd, "${cmd}"\\)`), `radio ignores "${cmd}"`);
+  }
+});
+
+test('the radio board sends every message the gateway expects', () => {
+  const radio = read('Esp32/Radio/Radio.ino') + read('Esp32/Radio/uartlink.h') + read('Esp32/Radio/cabinets.h');
+  assert.deepEqual(RADIO_TO_GATEWAY(), ['ready', 'cab', 'offline', 'hb']);
+  for (const t of RADIO_TO_GATEWAY()) {
+    assert.match(radio, new RegExp(`\\["t"\\]\\s*=\\s*"${t}"`), `radio never sends "${t}"`);
+  }
+});
+
+test('the radio board never joins Wi-Fi and stays on the fixed channel', () => {
+  const radio = read('Esp32/Radio/Radio.ino');
+  assert.doesNotMatch(radio, /WiFi\.begin\(|WiFi\.softAP\(|WiFiClient|WebServer/);
+  assert.match(radio, /esp_wifi_set_channel\(ESPNOW_CHANNEL/);
+});
+
+test('the radio board only trusts printable cabinet ids and keeps 19 slots', () => {
+  const cabinetsH = read('Esp32/Radio/cabinets.h');
+  assert.match(cabinetsH, /static bool idValid\(/);
+  assert.match(read('Esp32/Radio/Radio.ino'), /if \(!idValid\(m\.id\)\) return;/);
+  assert.equal(defines(read(PROTO)).MAX_CAB, 19);
+});
+
+test('the radio board drops over-long and unterminated UART lines', () => {
+  const link = read('Esp32/Radio/uartlink.h');
+  assert.match(link, /LINK_LINE_MAX/);
+  assert.match(link, /skipping/);
+  assert.match(link, /\[\s*"t"\s*\]\s*=\s*"cab"|linkCab/);
+});
+
+test('a score with the wrong number of values or an old sequence is ignored', () => {
+  const link = read('Esp32/Radio/uartlink.h');
+  assert.match(link, /size\(\) != FIELD_COUNT/);
+  assert.match(link, /seq < lastSeq/);
+});
