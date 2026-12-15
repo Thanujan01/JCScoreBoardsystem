@@ -4,3 +4,6 @@ dist
 .env.local
 dist-live
 dist-editor
+
+# Local ESP32 credentials: never commit
+**/secrets.h
