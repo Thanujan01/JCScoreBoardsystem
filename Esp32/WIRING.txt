@@ -1,0 +1,113 @@
+P10 SCOREBOARD - RECEIVER WIRING
+================================
+Sketch: Esp32/RX_panel   (pins are set in driver_esp32.h and driver_s3.h)
+
+Each output of the board goes by its own ribbon to the INPUT connector of the
+first panel in its chain. The next panels chain OUT -> IN.
+
+
+HUB12 CONNECTOR ON THE PANEL (16 pins)
+--------------------------------------
+   Pin 1 is marked by a small arrow or a square pad, and by the red stripe
+   on the ribbon.
+
+   Pin  1  OE      panel on/off
+   Pin  2  A       row select
+   Pin  4  B       row select
+   Pin  8  CLK     clock
+   Pin 10  LAT     latch
+   Pin 12  DATA    picture data (also printed DR or R)
+   Pin  3  GND     (any odd pin from 3 to 15 is also ground)
+
+   The other pins are not used.
+
+
+1. ESP32 DEV MODULE - 2 OUTPUTS
+-------------------------------
+   Arduino IDE board: ESP32 Dev Module     (ESP32 core 2.0.x, e.g. 2.0.17)
+
+   Signal   HUB12 pin   Channel A   Channel B
+   ------   ---------   ---------   ---------
+   OE           1       GPIO22      GPIO26
+   A            2       GPIO32      GPIO27
+   B            4       GPIO33      GPIO21
+   CLK          8       GPIO18      GPIO14
+   LAT         10       GPIO4       GPIO25
+   DATA        12       GPIO23      GPIO13
+   GND          3       GND         GND
+
+   - One chain only: use channel A and leave channel B unconnected.
+   - Channel B may flash for a moment at power-up. That is normal.
+
+
+2. ESP32-S3 - 3 OUTPUTS
+-----------------------
+   Arduino IDE board: ESP32S3 Dev Module, USB CDC On Boot: Enabled
+
+   Signal   HUB12 pin   Channel A   Channel B   Channel C
+                        (socket 1)  (socket 2)  (socket 3)
+   ------   ---------   ----------  ----------  ----------
+   OE           1       GPIO4       GPIO17      GPIO1
+   A            2       GPIO5       GPIO18      GPIO2
+   B            4       GPIO6       GPIO8       GPIO12
+   CLK          8       GPIO7       GPIO9       GPIO13
+   LAT         10       GPIO15      GPIO10      GPIO14
+   DATA        12       GPIO16      GPIO11      GPIO21
+   GND          3       GND         GND         GND
+
+   - Do not use these pins for anything on this board:
+     0, 3, 19, 20, 26-32, 35-37, 43-46 (boot, USB, flash, PSRAM, serial).
+
+
+3. TOTAL CABINET (4 x 3 PANELS) WITH THE ESP32-S3
+-------------------------------------------------
+   Set CAB_PRESET to 1 in cabinet.h. One ribbon per row, seen from the FRONT:
+
+   Channel A --> [A4]->[A3]->[A2]->[A1]    top row
+   Channel B --> [B4]->[B3]->[B2]->[B1]    middle row
+   Channel C --> [C4]->[C3]->[C2]->[C1]    bottom row
+
+   - The labels are what "Identify" on the dashboard shows. Number 1 is the
+     panel furthest from the board.
+   - Ribbon enters at the right instead: turn on "Chain starts at the right"
+     for that channel.
+   - Ribbons in the wrong sockets: no re-wiring needed. Dashboard > Advanced >
+     "Which socket each channel uses".
+
+
+4. POWER
+--------
+   - Feed 5 V to EVERY panel directly from the power supply, in parallel.
+     Never pass power through one panel to the next.
+   - Allow about 4 A per panel with all LEDs on. The Total cabinet has 12
+     panels: about 48 A at 5 V.
+   - Join all grounds: power supply, every panel, the ESP32, and the GND of
+     every ribbon.
+   - Never power the panels from the ESP32 board.
+
+
+5. SIGNAL LEVEL
+---------------
+   The boards send 3.3 V signals and the panels are made for 5 V. This works on
+   the bench but is out of spec. For the permanent install put a 74HCT245 (not
+   74HC245) between the board and each ribbon, and keep the ribbons short:
+
+   74HCT245 pin 20 (VCC)   5 V
+   74HCT245 pin 10 (GND)   GND
+   74HCT245 pin 1  (DIR)   5 V     (A side to B side)
+   74HCT245 pin 19 (/OE)   GND     (never leave it unconnected)
+   A1-A6 (pins 2-7)        OE, A, B, CLK, LAT, DATA from the ESP32
+   B1-B6 (pins 18-13)      the same six signals to the ribbon
+   A7, A8 (pins 8, 9)      GND     (unused inputs)
+
+   One chip per output: 2 for an ESP32 dev module, 3 for an ESP32-S3.
+
+
+6. FIRST TEST
+-------------
+   1. Switch the power off while wiring.
+   2. Connect ONE panel to channel A and switch on.
+   3. Dashboard: press "Identify", then "All LEDs".
+   4. Add the rest of the chain, then the other channels one at a time.
+   5. Speckled or scrambled picture: check GND first, then lower "Panel clock"
+      under Advanced on the dashboard.

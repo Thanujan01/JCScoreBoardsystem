@@ -25,17 +25,19 @@ static bool    cabHave[MAX_CAB];
 static char    cabId[MAX_CAB][CAB_ID_LEN];
 
 static uint32_t radioLastMs = 0;  // 0 = never heard
-static uint32_t radioUp = 0, radioHeap = 0, radioSeq = 0;
+static uint32_t radioUp = 0;
 static int      radioCabs = 0, radioOnline = 0;
 static bool     radioFull = false;
 
-// Defined in match.h: sends the last accepted score again.
+// Defined in match.h: sends the last accepted score again, always or only when
+// the radio board has another one.
 static void scoreResend();
+static void scoreCheck(uint64_t radioSeq);
 
 static bool radioAlive() { return radioLastMs && millis() - radioLastMs < RADIO_LOST_MS; }
 
 static void linkBegin() {
-  Serial2.setRxBufferSize(2048);
+  Serial2.setRxBufferSize(8192);           // several cabinets while the page is being served
   Serial2.begin(LINK_BAUD, SERIAL_8N1, LINK_RX_PIN, LINK_TX_PIN);
 }
 
@@ -83,11 +85,10 @@ static void linkLine(char *line) {
     }
   } else if (strcmp(t, "hb") == 0) {
     radioUp = doc["up"] | 0;
-    radioHeap = doc["heap"] | 0;
     radioCabs = doc["cabs"] | 0;
     radioOnline = doc["online"] | 0;
-    radioSeq = doc["seq"] | 0;
     radioFull = (doc["full"] | 0) != 0;
+    scoreCheck(doc["seq"] | (uint64_t)0);
   } else if (strcmp(t, "ready") == 0) {
     Serial.println(F("[link] radio board started"));
     scoreResend();                            // it may have lost power: give it the score again
@@ -112,10 +113,12 @@ static void linkPoll() {
 }
 
 /* ---------- JSON for the page ---------- */
-static const char *cabIdAt(int i) { return cabHave[i] ? cabId[i] : ""; }
-
 static String devsJson(const String &netPart, const String &matchPart) {
-  String j = "{\"up\":" + String((unsigned)(millis() / 1000)) +
+  size_t need = 400 + netPart.length() + matchPart.length();     // one piece of memory, not twenty
+  for (int i = 0; i < MAX_CAB; i++) if (cabHave[i]) need += cabCopy[i].length() + 1;
+  String j;
+  j.reserve(need);
+  j += "{\"up\":" + String((unsigned)(millis() / 1000)) +
              ",\"heap\":" + String((unsigned)ESP.getFreeHeap()) +
              ",\"net\":" + netPart + ",\"match\":" + matchPart +
              ",\"radio\":{\"ok\":" + String(radioAlive() ? 1 : 0) +
@@ -129,5 +132,6 @@ static String devsJson(const String &netPart, const String &matchPart) {
     j += cabCopy[i];
     first = false;
   }
-  return j + "]}";
+  j += "]}";
+  return j;
 }

@@ -7,7 +7,7 @@ import { reducer } from './engine.js';
 const GUARDED = new Set(['run', 'wide', 'noball', 'bye', 'legbye', 'wicket', 'swap', 'innings', 'edit', 'undo', 'redo', 'reset']);
 
 export const packHistory = ({ now, past, future }) => JSON.stringify({ now, past, future });
-export const unpackHistory = (doc) => ({ ...JSON.parse(doc.data), notice: null, rev: doc.rev });
+const unpackHistory = (doc) => ({ ...JSON.parse(doc.data), notice: null, rev: doc.rev });
 
 export const changed = (a, b) => a.now !== b.now || a.past !== b.past || a.future !== b.future;
 

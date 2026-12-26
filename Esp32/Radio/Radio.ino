@@ -20,6 +20,8 @@
    3. No packet for 8 s: offline. Back with a lower uptime: it restarted,
       and is sent its state at once.
    4. A new score is copied only into cabinets whose text changed.
+   5. A cabinet answers every state with what it now shows. No answer, or an
+      older one: that channel is sent again, a few times and further apart.
 
    WIRING   GPIO17 (TX) -> gateway GPIO16 (RX)
             GPIO16 (RX) <- gateway GPIO17 (TX)       common GND
@@ -33,7 +35,7 @@
 #include "esp_idf_version.h"
 #include "uartlink.h"            // also pulls in proto.h and cabinets.h
 
-static_assert(sizeof(Msg) == 243, "Msg must match the receivers");
+static_assert(sizeof(Msg) == 244, "Msg must match the receivers");
 
 // A received packet waiting for loop(). See onRecv().
 typedef struct { uint8_t mac[6]; Msg m; } RxItem;
@@ -60,17 +62,23 @@ static void sendChecked(const uint8_t *mac, const Msg &m, const char *what) {
   if (e != ESP_OK) Serial.printf("[now] %s to %s FAILED 0x%X\n", what, macStr(mac).c_str(), e);
 }
 
-// Sends BOTH channels. In a joined mode both packets carry surface 0's text
-// and style, so whichever arrives first paints the same picture.
-static void pushCab(int i) {
-  if (i < 0 || i >= MAX_CAB || !cab[i].used || adopted[i] != ALL_CH) return;
-  for (int c = 0; c < NCH; c++) {
+#define ACK_MS     200     // no answer for this long: send again (doubles each time, 1 s at most)
+#define FAIL_MS    30      // the radio itself reported a failure: no need to wait that long
+#define MAX_TRIES  6       // then leave it to the regular push every REPUSH_MS
+
+static inline uint32_t backoff(uint32_t first, uint8_t n) { return min(first << n, (uint32_t)1000); }
+
+// Joined channels all carry the text and style of their first one, so
+// whichever packet arrives first paints the same picture.
+static void sendState(int i, uint8_t channels) {
+  for (int c = 0; c < cab[i].nch; c++) {
+    if (!(channels & (1 << c))) continue;
     int si = surfOf(i, c);
     Msg m; memset(&m, 0, sizeof(m));
     m.magic = PROTO_MAGIC; m.type = MSG_STATE; m.ver = PROTO_VER;
     m.ch = c;
     m.flags = ESPNOW_CHANNEL;              // receivers follow this: always the same
-    m.linkMode = cab[i].linkMode; m.spiMHz = cab[i].spiMHz; m.ident = cab[i].ident;
+    m.linkMode = cab[i].linkMode; m.spiMHz = cab[i].spiMHz; m.ident = cab[i].ident; m.flip = cab[i].flip;
     strlcpy(m.id, cab[i].id, sizeof(m.id));
     strlcpy(m.name, cab[i].name, sizeof(m.name));
     m.field = cab[i].field[c];
@@ -90,7 +98,32 @@ static void pushCab(int i) {
     sendChecked(cab[i].mac, m, "state");
   }
   nSent[i]++;
+  ackDue[i] = millis() + backoff(ACK_MS, tries[i]);
+}
+
+// Sends EVERY channel, and starts waiting for the answers.
+static void pushCab(int i) {
+  if (i < 0 || i >= MAX_CAB || !cab[i].used || adopted[i] != allCh(cab[i].nch)) return;
+  tries[i] = 0;
+  waitAck[i] = allCh(cab[i].nch);
+  sendState(i, waitAck[i]);
   nextPush[i] = millis() + REPUSH_MS;
+}
+
+// True when a cabinet's answer shows it has what this board wants it to have.
+// A receiver too old to know the font keeps answering another one: after the
+// first such answer (oldFont) that no longer counts against it.
+static bool sameState(int i, const Msg &m) {
+  const auto &c = cab[i].c[m.ch];
+  const auto &s = cab[i].s[surfOf(i, m.ch)];
+  const uint8_t bit = 1 << m.ch;
+  return m.linkMode == cab[i].linkMode && m.ident == cab[i].ident && m.flip == cab[i].flip
+      && m.px == c.px && m.py == c.py && m.bright == c.bright
+      && m.serp == c.serp && m.right == c.right && m.below == c.below && m.rev == c.rev
+      && m.custom == c.custom && (!c.custom || memcmp(m.ord, c.ord, min(c.px * c.py, MAX_PANELS)) == 0)
+      && (m.font == s.font || (oldFont[i] & bit))
+      && m.sizePx == s.sizePx && m.yOff == s.yOff && m.modeSel == s.modeSel && m.speed == s.speed
+      && strncmp(m.text, s.text, sizeof(m.text) - 1) == 0;
 }
 
 static void sendDiscover() {
@@ -109,9 +142,8 @@ static void onSent(const uint8_t *mac, esp_now_send_status_t st) {
 #endif
   int i = cabFindMac(mac);
   if (i < 0) return;
-  if (st == ESP_NOW_SEND_SUCCESS) { nAck[i]++; retries[i] = 0; }
-  else { nFail[i]++;
-         if (retries[i] < 3) { retries[i]++; nextRetry[i] = millis() + 200; } }
+  if (st == ESP_NOW_SEND_SUCCESS) nAck[i]++;
+  else { nFail[i]++; ackDue[i] = millis() + backoff(FAIL_MS, tries[i]); }
 }
 
 #if ESP_IDF_VERSION_MAJOR >= 5
@@ -126,16 +158,17 @@ static void onRecv(const uint8_t *mac, const uint8_t *data, int len) {
   memcpy(&it.m, data, sizeof(it.m));
   if (it.m.magic != PROTO_MAGIC || it.m.ver != PROTO_VER) return;
   if (it.m.type != MSG_ANNOUNCE && it.m.type != MSG_ACK) return;
-  if (it.m.ch >= NCH) return;
+  if (it.m.ch >= MAX_CH) return;
   xQueueSend(rxQueue, &it, 0);
 }
 
 // What a cabinet reports the first time we hear from it: take it over, so
 // finding a cabinet never blanks it.
 static void adoptFrom(int i, const Msg &m) {
-  cab[i].linkMode = m.linkMode;
+  cab[i].linkMode = linkValid(m.linkMode, cab[i].nch) ? m.linkMode : 0;
   cab[i].spiMHz   = m.spiMHz ? m.spiMHz : 4;
-  cab[i].ident    = m.ident;
+  cab[i].ident    = m.ident <= TEST_MAX ? m.ident : 0;
+  cab[i].flip     = m.flip < outMapCount(cab[i].nch) ? m.flip : 0;
   cab[i].c[m.ch].px = m.px ? m.px : 1;
   cab[i].c[m.ch].py = m.py ? m.py : 1;
   cab[i].c[m.ch].serp  = m.serp;  cab[i].c[m.ch].right = m.right;
@@ -152,15 +185,17 @@ static void adoptFrom(int i, const Msg &m) {
   cab[i].s[si].sizePx = m.sizePx;
   cab[i].s[si].yOff   = (int8_t)clampY(m.yOff);
   cab[i].s[si].modeSel = m.modeSel;
-  cab[i].s[si].font    = m.font;
+  cab[i].s[si].font    = fontFix(m.font);
   cab[i].s[si].speed   = m.speed ? m.speed : 40;
 }
 
 static void handleRx(const uint8_t *mac, const Msg &m) {
-  if (!idValid(m.id)) return;              // not a v7 cabinet, or a damaged packet
+  if (!idValid(m.id)) return;              // not a cabinet, or a damaged packet
+  const int nch = (m.flags == 3) ? 3 : 2;  // outputs on its board; older firmware sends 0
+  if (m.ch >= nch) return;
   int i = cabFind(m.id);
   if (i < 0) {
-    i = cabAdd(m.id);
+    i = cabAdd(m.id, nch);
     if (i < 0) {                           // all 19 slots used by other IDs
       if (!tableFull) { tableFull = true; Serial.printf("[found] table full, ignoring %s\n", m.id); }
       return;
@@ -189,13 +224,20 @@ static void handleRx(const uint8_t *mac, const Msg &m) {
   }
 
   if (m.type == MSG_ANNOUNCE) {
+    if (nch != cab[i].nch) {
+      // Same ID, other kind of board (2 outputs became 3, or back). The saved
+      // layout describes wiring that is gone, so take what the new one reports.
+      Serial.printf("[swap] %s now has %d outputs, using its own layout\n", cab[i].id, nch);
+      cabReset(i, nch);
+      oldFont[i] = 0;
+    }
     cleanName(cab[i].name, m.name, sizeof(cab[i].name));
     cab[i].field[m.ch] = (m.field <= FIELD_COUNT) ? m.field : 0;   // always from the cabinet's own code
     const uint8_t bit = 1 << m.ch;
     if (!(adopted[i] & bit)) {
       adoptFrom(i, m);
       adopted[i] |= bit;
-      if (adopted[i] == ALL_CH) { applyFields(i); nextPush[i] = millis(); markDirty(); }
+      if (adopted[i] == allCh(cab[i].nch)) { applyFields(i); nextPush[i] = millis(); markDirty(); }
     } else if (lastSeen[i] == 0 || m.uptime + 2 < cab[i].rxUptime) {
       // First contact with a saved cabinet, or it restarted (uptime only ever
       // climbs, so a lower figure proves it): send it our copy.
@@ -205,6 +247,11 @@ static void handleRx(const uint8_t *mac, const Msg &m) {
     } else if (applyFields(i)) {
       nextPush[i] = millis();              // its code now shows a different value
     }
+  }
+  if (m.type == MSG_ACK && adopted[i] == allCh(cab[i].nch)) {      // see oldFont in cabinets.h
+    const uint8_t bit = 1 << m.ch;
+    if (sameState(i, m)) waitAck[i] &= ~bit;
+    if (m.font != cab[i].s[surfOf(i, m.ch)].font) oldFont[i] |= bit; else oldFont[i] &= ~bit;
   }
   lastSeen[i] = millis();
   cab[i].rxUptime = m.uptime;
@@ -226,6 +273,7 @@ static void nowBegin() {
    SETUP / LOOP
    ===================================================================== */
 void setup() {
+  setCpuFrequencyMhz(160);                 // plenty for this board, and cooler than 240
   Serial.begin(115200);
   delay(300);
   memset(cab, 0, sizeof(cab));
@@ -234,6 +282,7 @@ void setup() {
 
   WiFi.persistent(false);
   WiFi.mode(WIFI_STA);                     // never connected: only the radio is used
+  WiFi.setSleep(false);                    // it must hear the cabinets at any moment
   esp_wifi_set_promiscuous(true);          // needed to pin the channel
   esp_wifi_set_channel(ESPNOW_CHANNEL, WIFI_SECOND_CHAN_NONE);
   esp_wifi_set_promiscuous(false);
@@ -250,20 +299,21 @@ void setup() {
 void loop() {
   linkPoll();
 
+  // Sleeps until a packet comes, which ends the wait at once. 2 ms at most: the
+  // UART and the timers below are looked at in between.
   static RxItem it;
-  while (xQueueReceive(rxQueue, &it, 0) == pdTRUE) handleRx(it.mac, it.m);
+  if (xQueueReceive(rxQueue, &it, pdMS_TO_TICKS(2)) == pdTRUE)
+    do handleRx(it.mac, it.m); while (xQueueReceive(rxQueue, &it, 0) == pdTRUE);
 
   const uint32_t now = millis();
   for (int i = 0; i < MAX_CAB; i++) {
     if (!cab[i].used) continue;
-    if (retries[i] && now >= nextRetry[i]) {
-      uint8_t r = retries[i];
-      pushCab(i);
-      retries[i] = r;
-      if (retries[i] >= 3) retries[i] = 0;
-    }
     const bool on = cabOnline(i);
-    if (on && now >= nextPush[i]) pushCab(i);
+    if (on && (int32_t)(now - nextPush[i]) >= 0) pushCab(i);
+    else if (waitAck[i] && (int32_t)(now - ackDue[i]) >= 0) {
+      if (!on || tries[i] >= MAX_TRIES) waitAck[i] = 0;
+      else { tries[i]++; sendState(i, waitAck[i]); }
+    }
     if (on != wasOnline[i]) {              // went offline, or came (back) online
       wasOnline[i] = on;
       if (!on) { linkOffline(cab[i].id, false); Serial.printf("[offline] %s\n", cab[i].id); }
@@ -282,5 +332,5 @@ void loop() {
       if (cab[nextCab].used) { linkCab(nextCab); break; }
     }
   }
-  if (saveDirty && now >= saveAt) cabSave();
+  if (saveDirty && (int32_t)(now - saveAt) >= 0) cabSave();
 }

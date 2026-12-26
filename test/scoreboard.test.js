@@ -140,7 +140,7 @@ test('the LED cabinets get 19 values in a fixed order', () => {
   S.teams.B = 'யாழ்';
   const f = hardwareFields(S);
   assert.equal(f.length, 19);
-  assert.deepEqual(f.slice(0, 7), ['5', '0', '0', 'Arun', '5(2)', '>Bala', '0(0)']);
+  assert.deepEqual(f.slice(0, 7), ['5', '0', '0', 'Arun', '5', '>Bala', '0']);
   assert.deepEqual(f.slice(7, 13), ['0.2', '0.2', 'Kumar', '0.2', '5', '0']);
   assert.deepEqual(f.slice(13), ['Jaffna College', '????', '5/0', '-', '-', '-']);
 });

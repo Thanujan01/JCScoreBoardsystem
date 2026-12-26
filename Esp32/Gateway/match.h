@@ -28,7 +28,8 @@
 #define MATCH_RETRY_MS   15000       // until it is found
 #define MATCH_RECHECK_MS 300000      // then, so a new match is noticed without a restart
 #define MQTT_PREFIX      "jcsb/v1/"  // same as VITE_MQTT_TOPIC_PREFIX in the web app
-#define MQTT_RETRY_MS    15000
+#define MQTT_RETRY_MS    2000        // doubles after every failure ...
+#define MQTT_RETRY_MAX   15000       // ... up to this
 
 static WiFiClient       plainClient;
 static WiFiClientSecure tlsClient;
@@ -38,7 +39,6 @@ static char     matchId[44]  = "";   // public key, base64url
 static bool     matchNew     = false; // the next score must reset the radio board's sequence
 static uint64_t lastSeq      = 0;
 static uint32_t scoreAtMs    = 0;     // last accepted score, 0 = none yet
-static uint32_t mqttFails    = 0;
 
 static char     lastValues[FIELD_COUNT][FIELD_LEN];
 static bool     haveValues   = false;
@@ -111,6 +111,12 @@ static void scoreResend() {
   if (haveValues) scoreSend(true);
 }
 
+// The radio board's heartbeat says which score it has. A line lost on the wire
+// is put right here within 3 s instead of waiting for the scorer's page.
+static void scoreCheck(uint64_t radioSeq) {
+  if (haveValues && radioSeq != lastSeq) scoreResend();
+}
+
 static void onScore(char *topic, uint8_t *payload, unsigned int len) {
   (void)topic;
   static char next[FIELD_COUNT][FIELD_LEN];
@@ -125,8 +131,14 @@ static void onScore(char *topic, uint8_t *payload, unsigned int len) {
 }
 
 /* ---------- which match ---------- */
-// Asks the website's database which match is on. True when it answered.
-static bool fetchMatch() {
+// Asks the website's database which match is on. True when it answered. The
+// secure connection takes a second or more, so it runs in a task of its own and
+// matchLoop() picks up the answer: a score arriving meanwhile is not held up.
+enum { LOOK_IDLE, LOOK_BUSY, LOOK_FOUND, LOOK_FAILED };
+static volatile uint8_t lookState = LOOK_IDLE;
+static char lookId[44];                             // written by the task, read after LOOK_FOUND
+
+static bool findMatch() {
   WiFiClientSecure tls;
   tls.setCACert(ROOT_CA);
   tls.setHandshakeTimeout(8);
@@ -146,8 +158,18 @@ static bool fetchMatch() {
     Serial.printf("[match] no code yet (http %d). Open the score editor once\n", status);
     return false;
   }
-  if (id != matchId) {                              // a different match: start over
-    strcpy(matchId, id.c_str());
+  strcpy(lookId, id.c_str());
+  return true;
+}
+
+static void lookTask(void *) {
+  lookState = findMatch() ? LOOK_FOUND : LOOK_FAILED;
+  vTaskDelete(nullptr);
+}
+
+static void useMatch() {
+  if (strcmp(lookId, matchId) != 0) {               // a different match: start over
+    strcpy(matchId, lookId);
     mqtt.disconnect();                              // resubscribes to the new topic
     lastSeq = 0;
     haveValues = false;
@@ -157,7 +179,6 @@ static bool fetchMatch() {
     gwPrefs.end();
     Serial.println(F("[match] new match code"));
   }
-  return true;
 }
 
 static void matchBegin() {
@@ -179,36 +200,39 @@ static void matchBegin() {
 
 // Runs in loop(). Does nothing offline.
 static void matchLoop() {
-  static uint32_t lookNext = 0, mqttNext = 0;
-  static bool looked = false;
+  static uint32_t lookNext = 0, mqttNext = 0, mqttWait = MQTT_RETRY_MS;
   const uint32_t now = millis();
 
   if (!netOnline()) {
     if (mqtt.connected()) mqtt.disconnect();
-    looked = false;                                 // look again when the router is back
     return;
   }
 
-  if ((int32_t)(now - lookNext) >= 0) {
-    looked = fetchMatch();
-    lookNext = now + (looked ? MATCH_RECHECK_MS : MATCH_RETRY_MS);
+  if (lookState == LOOK_FOUND || lookState == LOOK_FAILED) {
+    if (lookState == LOOK_FOUND) useMatch();
+    lookNext = now + (lookState == LOOK_FOUND ? MATCH_RECHECK_MS : MATCH_RETRY_MS);
+    lookState = LOOK_IDLE;
+  } else if (lookState == LOOK_IDLE && (int32_t)(now - lookNext) >= 0) {
+    lookState = LOOK_BUSY;
+    if (xTaskCreatePinnedToCore(lookTask, "match", 10240, nullptr, 1, nullptr, 1) != pdPASS) lookState = LOOK_FAILED;
   }
   if (!matchId[0]) return;
 
   if (!mqtt.connected()) {
     if ((int32_t)(now - mqttNext) < 0) return;
-    mqttNext = now + MQTT_RETRY_MS;
     String id = "jcsb-gw-" + String((uint32_t)ESP.getEfuseMac(), HEX);
     const bool ok = (MQTT_USER_DEFAULT[0])
         ? mqtt.connect(id.c_str(), MQTT_USER_DEFAULT, MQTT_PASS_DEFAULT)
         : mqtt.connect(id.c_str());
     if (!ok) {
-      mqttFails++;
+      mqttNext = millis() + mqttWait;
+      mqttWait = min(mqttWait * 2, (uint32_t)MQTT_RETRY_MAX);
       Serial.printf("[mqtt] connect failed, state %d\n", mqtt.state());
       return;
     }
     String topic = String(MQTT_PREFIX) + matchId + "/hw";
     mqtt.subscribe(topic.c_str(), 1);
+    mqttWait = MQTT_RETRY_MS;
     Serial.println(F("[mqtt] connected, waiting for the score"));
   }
   mqtt.loop();

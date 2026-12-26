@@ -6,6 +6,9 @@
    learned from the packet, so a replacement board with the same ID simply
    takes over the saved settings.
 
+   A cabinet has 2 or 3 output channels; its board says how many. "nch" is
+   that number and every loop over a cabinet's channels stops there.
+
    The table, every setting and the last score are kept in flash.
    ===================================================================== */
 #pragma once
@@ -13,7 +16,7 @@
 #include <ArduinoJson.h>
 #include "proto.h"
 
-#define FONT_METADATA_ONLY 1     // only the font count is needed here
+#define FONT_METADATA_ONLY 1     // only the font list is needed here
 #include "fonts.h"
 
 typedef struct {
@@ -21,22 +24,34 @@ typedef struct {
   uint8_t  mac[6];
   char     id[CAB_ID_LEN];
   char     name[CAB_NAME_LEN];
-  uint8_t  linkMode, spiMHz, ident;
-  struct { uint8_t px, py, serp, right, below, rev, bright;
-           uint8_t ord[MAX_PANELS], custom; } c[NCH];
-  struct { char text[160]; uint8_t sizePx, modeSel, font; uint16_t speed; int8_t yOff; } s[NCH];
-  uint8_t  field[NCH];            // from the cabinet's code, refreshed on every announce
+  uint8_t  linkMode, spiMHz, ident, flip;
+  uint8_t  nch;                       // output channels of its board: 2 or 3
+  uint8_t  field[MAX_CH];             // from the cabinet's code, refreshed on every announce
   uint32_t rxUptime;
+  // Per channel from here on. Only nch of each are written to flash (see cabPack).
+  struct { uint8_t px, py, serp, right, below, rev, bright;
+           uint8_t ord[MAX_PANELS], custom; } c[MAX_CH];
+  struct { char text[160]; uint8_t sizePx, modeSel, font; uint16_t speed; int8_t yOff; } s[MAX_CH];   // font: see FONT in proto.h
 } Cab;
 
-#define ALL_CH ((1 << NCH) - 1)
+static inline uint8_t allCh(int nch) { return (uint8_t)((1 << nch) - 1); }
 
 static Cab      cab[MAX_CAB];
 static uint8_t  adopted[MAX_CAB];            // channels that have reported since start
-static uint32_t lastSeen[MAX_CAB], nextPush[MAX_CAB], nextRetry[MAX_CAB], dupUntil[MAX_CAB];
-static uint8_t  retries[MAX_CAB];
+static uint32_t lastSeen[MAX_CAB], nextPush[MAX_CAB], dupUntil[MAX_CAB];
+// Sure delivery: the channels whose state was sent but not yet answered by the
+// cabinet itself, how often it was sent again, and when to do so next.
+static uint8_t  waitAck[MAX_CAB], tries[MAX_CAB];
+static volatile uint32_t ackDue[MAX_CAB];
 static uint16_t nSent[MAX_CAB], nAck[MAX_CAB], nFail[MAX_CAB];
 static bool     wasOnline[MAX_CAB];
+// Typed test text pinned on a surface: the live score does not overwrite it.
+// Not saved, so a restart of the radio board goes back to the score. Cleared
+// by "untest" from the dashboard, or when the score really changes.
+static bool     testOn[MAX_CAB][MAX_CH];
+// Channels whose cabinet answered with another font than it was sent: its
+// receiver was flashed before that font (or bold) existed.
+static uint8_t  oldFont[MAX_CAB];
 static bool     tableFull = false;           // an ID was refused because all 19 slots are used
 
 // The last score, kept so the panels come back after a power cut even with
@@ -129,22 +144,35 @@ static bool swapModules(int i, int c, int a, int b) {
 }
 
 static inline int clampY(long v) { return v < -127 ? -127 : (v > 127 ? 127 : (int)v); }
-static int surfOf(int i, int c) { return cab[i].linkMode ? 0 : c; }
+static int surfOf(int i, int c) { return linkSurf(cab[i].linkMode, c); }   // the display channel c is part of
 
 /* ---------- slots ---------- */
-static int cabAdd(const char *id) {
+// Default settings for a board with nch outputs, to be replaced by what the
+// cabinet reports. Its ID, name and address stay.
+static void cabReset(int i, int nch) {
+  cab[i].nch = nch;
+  cab[i].linkMode = 0; cab[i].ident = 0; cab[i].flip = 0;
+  memset(cab[i].c, 0, sizeof(cab[i].c));
+  memset(cab[i].s, 0, sizeof(cab[i].s));
+  memset(cab[i].field, 0, sizeof(cab[i].field));
+  for (int c = 0; c < MAX_CH; c++) {
+    cab[i].c[c].px = 1; cab[i].c[c].py = 1; cab[i].c[c].serp = 1;
+    cab[i].c[c].bright = 100;
+    buildOrder(i, c);
+    cab[i].s[c].speed = 40; cab[i].s[c].font = FONT_DEFAULT;
+    testOn[i][c] = false;
+  }
+  adopted[i] = 0;
+}
+
+static int cabAdd(const char *id, int nch) {
   for (int i = 0; i < MAX_CAB; i++) {
     if (cab[i].used) continue;
     memset(&cab[i], 0, sizeof(cab[i]));
     cab[i].used = true;
     strlcpy(cab[i].id, id, sizeof(cab[i].id));
-    for (int c = 0; c < NCH; c++) {
-      cab[i].c[c].px = 1; cab[i].c[c].py = 1; cab[i].c[c].serp = 1;
-      cab[i].c[c].bright = 100;
-      buildOrder(i, c);
-      cab[i].s[c].speed = 40;
-    }
-    adopted[i] = 0; lastSeen[i] = 0; nextPush[i] = 0; retries[i] = 0;
+    cabReset(i, nch);
+    lastSeen[i] = 0; nextPush[i] = 0; waitAck[i] = 0; oldFont[i] = 0;
     nSent[i] = nAck[i] = nFail[i] = 0; wasOnline[i] = false; dupUntil[i] = 0;
     return i;
   }
@@ -153,7 +181,8 @@ static int cabAdd(const char *id) {
 
 static void cabForget(int i) {
   memset(&cab[i], 0, sizeof(cab[i]));
-  adopted[i] = 0; lastSeen[i] = 0; retries[i] = 0; wasOnline[i] = false; dupUntil[i] = 0;
+  for (int c = 0; c < MAX_CH; c++) testOn[i][c] = false;
+  adopted[i] = 0; lastSeen[i] = 0; waitAck[i] = 0; oldFont[i] = 0; wasOnline[i] = false; dupUntil[i] = 0;
   nSent[i] = nAck[i] = nFail[i] = 0;
 }
 
@@ -163,9 +192,14 @@ static void cabForget(int i) {
 // settable here.
 static void cabApply(int i, int c, const char *k, long v) {
   int si = surfOf(i, c);
-  if      (!strcmp(k, "link"))     { if (v >= 0 && v <= 3) cab[i].linkMode = v; }
+  if      (!strcmp(k, "link"))     { if (linkValid(v, cab[i].nch)) {
+                                       cab[i].linkMode = v;     // a joined display has one brightness
+                                       for (int x = 0; x < cab[i].nch; x++)
+                                         cab[i].c[x].bright = cab[i].c[surfOf(i, x)].bright; } }
   else if (!strcmp(k, "spi"))      { cab[i].spiMHz = constrain(v, 1, 20); }
-  else if (!strcmp(k, "ident"))    { cab[i].ident = v ? 1 : 0; }
+  else if (!strcmp(k, "untest"))   { testOn[i][si] = false; }
+  else if (!strcmp(k, "ident"))    { cab[i].ident = constrain(v, 0, TEST_MAX); }
+  else if (!strcmp(k, "flip"))     { cab[i].flip = constrain(v, 0, outMapCount(cab[i].nch) - 1); }
   else if (!strcmp(k, "px"))       { cab[i].c[c].px = constrain(v, 1, 32); }
   else if (!strcmp(k, "py"))       { cab[i].c[c].py = constrain(v, 1, 32); }
   else if (!strcmp(k, "serp"))     { cab[i].c[c].serp  = v ? 1 : 0; buildOrder(i, c); }
@@ -174,12 +208,13 @@ static void cabApply(int i, int c, const char *k, long v) {
   else if (!strcmp(k, "rev"))      { cab[i].c[c].rev   = v ? 1 : 0; buildOrder(i, c); }
   else if (!strcmp(k, "ordreset")) { buildOrder(i, c); }
   else if (!strcmp(k, "bright"))   { cab[i].c[c].bright = constrain(v, 1, 100);
-                                     if (cab[i].linkMode)
-                                       for (int x = 0; x < NCH; x++) cab[i].c[x].bright = cab[i].c[c].bright; }
+                                     for (int x = 0; x < cab[i].nch; x++)
+                                       if (surfOf(i, x) == si) cab[i].c[x].bright = cab[i].c[c].bright; }
   else if (!strcmp(k, "szpx"))     { cab[i].s[si].sizePx = constrain(v, 0, 255); }
   else if (!strcmp(k, "yoff"))     { cab[i].s[si].yOff = (int8_t)clampY(v); }
   else if (!strcmp(k, "ydy"))      { cab[i].s[si].yOff = (int8_t)clampY((long)cab[i].s[si].yOff + clampY(v)); }
-  else if (!strcmp(k, "font"))     { cab[i].s[si].font = constrain(v, 0, GFONT_COUNT - 1); }
+  else if (!strcmp(k, "font"))     { cab[i].s[si].font = fontFix((cab[i].s[si].font & FONT_BOLD) | constrain(v, 0, 127)); }
+  else if (!strcmp(k, "bold"))     { cab[i].s[si].font = (cab[i].s[si].font & ~FONT_BOLD) | (v ? FONT_BOLD : 0); }
   else if (!strcmp(k, "mode"))     { cab[i].s[si].modeSel = constrain(v, 0, 2); }
   else if (!strcmp(k, "speed"))    { cab[i].s[si].speed = constrain(v, 10, 500); }
 }
@@ -190,11 +225,13 @@ static void cabSwap(int i, int c, const char *v) {
   if (comma) swapModules(i, c, atoi(v) - 1, atoi(comma + 1) - 1);
 }
 
-// Typed text only counts for a channel whose code says it shows no score value.
+// Typed text works on every cabinet. On one that normally shows a score value it
+// is a TEST: it stays on the panels, and the live score is held back, until
+// "Resume live score" or until the score changes.
 static void cabText(int i, int c, const char *v) {
   int si = surfOf(i, c);
-  if (cab[i].field[c] != 0) return;
   strlcpy(cab[i].s[si].text, v, sizeof(cab[i].s[si].text));
+  testOn[i][si] = true;
 }
 
 /* ---------- score -> cabinets ---------- */
@@ -202,10 +239,11 @@ static void cabText(int i, int c, const char *v) {
 static bool applyFields(int i) {
   if (!haveScore || !cab[i].used) return false;
   bool changed = false;
-  const int channels = cab[i].linkMode ? 1 : NCH;    // joined: one surface
-  for (int c = 0; c < channels; c++) {
+  for (int c = 0; c < cab[i].nch; c++) {
+    if (surfOf(i, c) != c) continue;                 // joined to an earlier channel
     const int f = cab[i].field[c];
     if (f < 1 || f > FIELD_COUNT) continue;          // 0 = typed by hand
+    if (testOn[i][c]) continue;                      // a typed test is on show
     char *text = cab[i].s[c].text;
     if (strncmp(text, lastValues[f - 1], sizeof(cab[i].s[c].text)) == 0) continue;
     strlcpy(text, lastValues[f - 1], sizeof(cab[i].s[c].text));
@@ -223,16 +261,19 @@ static void cabJson(int i, JsonDocument &d) {
   o["mac"] = macStr(cab[i].mac);
   o["name"] = cab[i].name;
   JsonArray f = o["f"].to<JsonArray>();
-  for (int c = 0; c < NCH; c++) f.add(cab[i].field[c]);
+  for (int c = 0; c < cab[i].nch; c++) f.add(cab[i].field[c]);
   o["on"] = cabOnline(i) ? 1 : 0;
   o["dup"] = (dupUntil[i] && (int32_t)(dupUntil[i] - millis()) > 0) ? 1 : 0;
+  o["old"] = oldFont[i] ? 1 : 0;
   o["link"] = cab[i].linkMode;
   o["spi"] = cab[i].spiMHz;
   o["ident"] = cab[i].ident;
+  { JsonArray t = o["tst"].to<JsonArray>(); for (int c = 0; c < cab[i].nch; c++) t.add(testOn[i][c] ? 1 : 0); }
+  o["flip"] = cab[i].flip;
   o["sent"] = nSent[i]; o["ack"] = nAck[i]; o["fail"] = nFail[i];
   o["rxup"] = cab[i].rxUptime;
   JsonArray ca = o["c"].to<JsonArray>();
-  for (int c = 0; c < NCH; c++) {
+  for (int c = 0; c < cab[i].nch; c++) {
     JsonObject x = ca.add<JsonObject>();
     x["px"] = cab[i].c[c].px; x["py"] = cab[i].c[c].py; x["custom"] = cab[i].c[c].custom;
     JsonArray ord = x["ord"].to<JsonArray>();
@@ -242,24 +283,74 @@ static void cabJson(int i, JsonDocument &d) {
     x["bright"] = cab[i].c[c].bright;
   }
   JsonArray sa = o["s"].to<JsonArray>();
-  for (int c = 0; c < NCH; c++) {
+  for (int c = 0; c < cab[i].nch; c++) {
     JsonObject x = sa.add<JsonObject>();
-    x["text"] = cab[i].s[c].text; x["font"] = cab[i].s[c].font;
+    x["text"] = cab[i].s[c].text; x["font"] = cab[i].s[c].font & ~FONT_BOLD;
+    x["bold"] = (cab[i].s[c].font & FONT_BOLD) ? 1 : 0;
     x["szpx"] = cab[i].s[c].sizePx; x["yoff"] = cab[i].s[c].yOff;
     x["mode"] = cab[i].s[c].modeSel; x["speed"] = cab[i].s[c].speed;
   }
 }
 
 /* ---------- flash ---------- */
+// Written after 10 quiet seconds, and at the latest 60 s after the first change.
+#define SAVE_QUIET_MS 10000
+#define SAVE_MAX_MS   60000
 static bool saveDirty = false;
-static uint32_t saveAt = 0;
+static uint32_t saveAt = 0, dirtySince = 0;
 
+// One cabinet as it is stored: the fixed part, then nch channels, then nch
+// texts. The flash partition is 20 KB; three full channels for all 19 cabinets
+// would nearly fill it, and a 2-output cabinet has no use for the third.
+#define CAB_HEAD offsetof(Cab, c)
+static size_t cabBytes(int nch) { return CAB_HEAD + nch * (sizeof(cab[0].c[0]) + sizeof(cab[0].s[0])); }
+static uint8_t cabBlob[sizeof(Cab)];
+
+// True for a text that is only a copy of the score (kept once, under "vals").
+static bool showsScore(const Cab &k, int c) {
+  return haveScore && linkSurf(k.linkMode, c) == c && k.field[c] >= 1 && k.field[c] <= FIELD_COUNT;
+}
+
+// The uptime and copies of the score are stored empty: flash is then written
+// for a real change only, and a new score is one small entry, not every cabinet.
+static size_t cabPack(const Cab &k) {
+  const size_t nc = k.nch * sizeof(k.c[0]), ns = k.nch * sizeof(k.s[0]);
+  memcpy(cabBlob, &k, CAB_HEAD);
+  memcpy(cabBlob + CAB_HEAD, k.c, nc);
+  memcpy(cabBlob + CAB_HEAD + nc, k.s, ns);
+  memset(cabBlob + offsetof(Cab, rxUptime), 0, sizeof(k.rxUptime));
+  for (int c = 0; c < k.nch; c++)
+    if (showsScore(k, c)) memset(cabBlob + CAB_HEAD + nc + c * sizeof(k.s[0]), 0, sizeof(k.s[0].text));
+  return CAB_HEAD + nc + ns;
+}
+
+// False, and k left empty, when the stored bytes are not a whole cabinet.
+static bool cabUnpack(Cab &k, size_t len) {
+  memset(&k, 0, sizeof(k));
+  if (len < CAB_HEAD) return false;
+  memcpy(&k, cabBlob, CAB_HEAD);
+  if (!k.used || (k.nch != 2 && k.nch != 3) || len != cabBytes(k.nch) || !idValid(k.id)) {
+    memset(&k, 0, sizeof(k));
+    return false;
+  }
+  const size_t nc = k.nch * sizeof(k.c[0]);
+  memcpy(k.c, cabBlob + CAB_HEAD, nc);
+  memcpy(k.s, cabBlob + CAB_HEAD + nc, k.nch * sizeof(k.s[0]));
+  if (!linkValid(k.linkMode, k.nch)) k.linkMode = 0;
+  return true;
+}
+
+// Keys are "k0".."k18". The older firmware used "c0".."c18" with another layout:
+// those are removed, and the cabinets report their settings again by themselves.
 static void cabSave() {
   prefs.begin("p10rx", false);
   bool ok = true;
   for (int i = 0; i < MAX_CAB; i++) {
-    char k[8]; snprintf(k, sizeof(k), "c%d", i);
-    if (cab[i].used) ok &= prefs.putBytes(k, &cab[i], sizeof(Cab)) == sizeof(Cab);
+    char k[8];
+    snprintf(k, sizeof(k), "c%d", i);
+    if (prefs.isKey(k)) prefs.remove(k);
+    snprintf(k, sizeof(k), "k%d", i);
+    if (cab[i].used) { const size_t n = cabPack(cab[i]); ok &= prefs.putBytes(k, cabBlob, n) == n; }
     else if (prefs.isKey(k)) prefs.remove(k);
   }
   if (haveScore) {
@@ -275,18 +366,17 @@ static void cabLoad() {
   prefs.begin("p10rx", true);
   int n = 0;
   for (int i = 0; i < MAX_CAB; i++) {
-    char k[8]; snprintf(k, sizeof(k), "c%d", i);
-    if (prefs.isKey(k) && prefs.getBytesLength(k) == sizeof(Cab)) {
-      prefs.getBytes(k, &cab[i], sizeof(Cab));
-      // A damaged entry must never become a cabinet.
-      if (cab[i].used && !idValid(cab[i].id)) memset(&cab[i], 0, sizeof(Cab));
-      if (cab[i].used) {
-        adopted[i] = ALL_CH;                   // saved settings win over what a cabinet reports
-        for (int c = 0; c < NCH; c++)
-          if (!orderValid(cab[i].c[c].ord, cab[i].c[c].px * cab[i].c[c].py)) buildOrder(i, c);
-        n++;
-      }
+    char k[8]; snprintf(k, sizeof(k), "k%d", i);
+    if (!prefs.isKey(k)) continue;
+    const size_t len = prefs.getBytesLength(k);
+    // A damaged entry must never become a cabinet.
+    if (len > sizeof(cabBlob) || prefs.getBytes(k, cabBlob, sizeof(cabBlob)) != len || !cabUnpack(cab[i], len)) continue;
+    adopted[i] = allCh(cab[i].nch);            // saved settings win over what a cabinet reports
+    for (int c = 0; c < cab[i].nch; c++) {
+      if (!orderValid(cab[i].c[c].ord, cab[i].c[c].px * cab[i].c[c].py)) buildOrder(i, c);
+      cab[i].s[c].font = fontFix(cab[i].s[c].font);      // it may have a removed font saved
     }
+    n++;
   }
   if (prefs.isKey("vals") && prefs.getBytesLength("vals") == sizeof(lastValues)) {
     prefs.getBytes("vals", lastValues, sizeof(lastValues));
@@ -294,8 +384,13 @@ static void cabLoad() {
     lastSeq = prefs.getULong64("seq", 0);
     haveScore = true;
   }
+  for (int i = 0; i < MAX_CAB; i++) applyFields(i);      // the texts that were stored empty
   prefs.end();
   Serial.printf("[flash] %d cabinet(s) restored%s\n", n, haveScore ? ", last score restored" : "");
 }
 
-static void markDirty() { saveDirty = true; saveAt = millis() + 10000; }
+static void markDirty() {
+  const uint32_t now = millis();
+  if (!saveDirty) { saveDirty = true; dirtySince = now; }
+  saveAt = now - dirtySince + SAVE_QUIET_MS < SAVE_MAX_MS ? now + SAVE_QUIET_MS : dirtySince + SAVE_MAX_MS;
+}

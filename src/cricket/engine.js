@@ -1,7 +1,7 @@
 // Pure scoring rules. No React, no storage, no network.
 
 export const INNINGS = ['A1', 'A2', 'B1', 'B2'];
-export const UNDO_LIMIT = 3;
+const UNDO_LIMIT = 3;
 
 const batter = (n = '') => ({ n, r: 0, b: 0 });
 const bowler = (n = '') => ({ n, balls: 0, r: 0, w: 0 });
@@ -23,8 +23,8 @@ export const fresh = () => ({
 });
 
 export const overs = (balls) => `${Math.floor(balls / 6)}.${balls % 6}`;
-export const battingTeam = (S) => S.cur[0];
-export const bowlingTeam = (S) => (S.cur[0] === 'A' ? 'B' : 'A');
+const battingTeam = (S) => S.cur[0];
+const bowlingTeam = (S) => (S.cur[0] === 'A' ? 'B' : 'A');
 
 export function missing(S) {
   const m = [];

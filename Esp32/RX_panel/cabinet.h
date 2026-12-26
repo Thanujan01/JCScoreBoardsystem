@@ -14,8 +14,12 @@
    CAB_PX/PY  panels across and down, used until the dashboard changes it
               (one 32x16 pixel panel is 320 x 160 mm)
 
+   CAB_SPLIT  the cabinet's rows are shared out over 3 outputs, stacked. Only
+              used on the 3-output board (ESP32-S3); the same preset on a
+              2-output board drives the whole cabinet from channel A.
+
    PRESET  ID       CABINET (mm)  SHOWS
-        1  TOTAL    1280 x 480   Total
+        1  TOTAL    1280 x 480   Total       (ESP32-S3: A top row, B middle, C bottom)
         2  WKTS      320 x 320   Wickets
         3  EXTRAS    640 x 320   Extras
         4  BAT1N    2560 x 320   Batsman 1
@@ -37,10 +41,13 @@
    ===================================================================== */
 #pragma once
 
-#define CAB_PRESET 1          // <-- 1..19, set this before flashing each board
+#define CAB_PRESET 5          // <-- 1..19, set this before flashing each board
 
-// Channel B is for a board that drives a second chain; 0 = typed text.
+// Channels B and C are for a board that drives more chains, each a display of
+// its own: the score value it shows, 0 = typed text. Not used by a channel that
+// is joined to A.
 #define CAB_FIELD_B 0
+#define CAB_FIELD_C 0
 
 #if CAB_PRESET == 1
   #define CAB_ID    "TOTAL"
@@ -48,6 +55,7 @@
   #define CAB_FIELD 1
   #define CAB_PX    4
   #define CAB_PY    3
+  #define CAB_SPLIT 3
 #elif CAB_PRESET == 2
   #define CAB_ID    "WKTS"
   #define CAB_NAME  "Wickets"
@@ -158,4 +166,18 @@
   #define CAB_PY    2
 #else
   #error "CAB_PRESET must be 1 to 19"
+#endif
+
+// The layout a new board starts with. After that the dashboard's settings rule.
+#if NCH == 3 && defined(CAB_SPLIT)
+  #if CAB_PY % CAB_SPLIT
+    #error "CAB_PY must divide evenly over the outputs"
+  #endif
+  #define CAB_FIRST_LINK   2                       // A, B and C stacked, one display
+  #define CAB_FIRST_PX(c)  CAB_PX
+  #define CAB_FIRST_PY(c)  (CAB_PY / CAB_SPLIT)
+#else
+  #define CAB_FIRST_LINK   0
+  #define CAB_FIRST_PX(c)  ((c) == 0 ? CAB_PX : 1)
+  #define CAB_FIRST_PY(c)  ((c) == 0 ? CAB_PY : 1)
 #endif

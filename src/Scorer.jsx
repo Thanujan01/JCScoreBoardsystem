@@ -62,10 +62,6 @@ export default function Scorer({ onSignOut }) {
 
   const link = liveLink(keys.id);
 
-  if (sync === 'loading') {
-    return <main className="gate"><p role="status">Loading the match</p></main>;
-  }
-
   return (
     <>
       <TopBar

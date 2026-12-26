@@ -1,8 +1,11 @@
 /* =====================================================================
    net.h - Wi-Fi: the dashboard network, saved router networks, the mode
    ---------------------------------------------------------------------
-   The gateway ALWAYS runs its own network (AP_SSID, dashboard at
-   http://192.168.4.1), so the panels can be set up at any time.
+   The gateway's own network (AP_SSID, dashboard at http://192.168.4.1) is up
+   whenever it is needed: in OFFLINE mode, while no router is saved, and while
+   the router has not been joined (or was lost). Once ONLINE mode has joined
+   the router the network is switched off, and the dashboard is at the
+   gateway's address on the router (printed on the serial monitor).
 
    Mode 1, ONLINE:  also joins the saved router (up to 5, tried in turn)
                     and listens for the score on HiveMQ.
@@ -136,6 +139,31 @@ static void netBegin() {
 }
 
 static bool staConnected() { return WiFi.status() == WL_CONNECTED; }
+
+// The dashboard network follows the mode: on in Offline mode and until the
+// router is joined, off while Online mode is connected. Changes are held for
+// a few seconds so a brief Wi-Fi drop does not make it flap.
+#define AP_HOLD_MS 5000
+static bool apOn = true;
+static void apUpdate() {
+  static uint32_t since = 0;
+  static bool pending = false, want = true;
+  const bool need = !(operationMode == MODE_ONLINE && staConnected());
+  if (need == apOn) { pending = false; return; }
+  if (!pending || want != need) { pending = true; want = need; since = millis(); return; }
+  if (millis() - since < AP_HOLD_MS) return;
+  pending = false;
+  apOn = need;
+  if (apOn) {
+    WiFi.enableAP(true);
+    apBegin();
+    Serial.println(F("[wifi] dashboard network on"));
+  } else {
+    WiFi.softAPdisconnect(false);
+    WiFi.enableAP(false);
+    Serial.printf("[wifi] dashboard network off; dashboard at http://%s/\n", WiFi.localIP().toString().c_str());
+  }
+}
 static bool netOnline() { return operationMode == MODE_ONLINE && staConnected(); }
 
 // Online or offline, without a restart. Nothing else is touched.
@@ -152,6 +180,7 @@ static void netLoop() {
   static bool     trying = false, up = false;
   static uint32_t since = 0, wifiNext = 0;
   const uint32_t now = millis();
+  apUpdate();
 
   if (operationMode != MODE_ONLINE || !netCount) {
     if (trying || up) { WiFi.disconnect(false, false); trying = up = false; }

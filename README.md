@@ -54,13 +54,13 @@ A custom domain is added under Netlify > Domain management, and `VITE_PUBLIC_URL
 
 ## Scoreboard hardware (two S3 boards + 19 cabinets)
 
-See `Esp32/Smart_P10.md` section 13.
+See `Esp32/Smart_P10.md` sections 13 and 14.
 
 | Board | Sketch | Libraries |
 |---|---|---|
 | ESP32-S3 "gateway" | `Esp32/Gateway/Gateway.ino` | ArduinoJson v7, PubSubClient, Crypto |
 | ESP32-S3 "radio" | `Esp32/Radio/Radio.ino` | ArduinoJson v7 |
-| 19 ESP32 dev modules | `Esp32/RX_panel/RX_panel.ino` | (see its header) |
+| 19 cabinet receivers: ESP32 dev module (2 outputs) or ESP32-S3 (3 outputs, used for Total) | `Esp32/RX_panel/RX_panel.ino` | none |
 
 **Wire the two S3 boards** (cross TX and RX, and join GND): gateway GPIO17 to radio GPIO16,
 gateway GPIO16 to radio GPIO17, GND to GND.
@@ -75,7 +75,10 @@ gateway GPIO16 to radio GPIO17, GND to GND.
 `http://192.168.4.1`, add the router, press Online. Hold BOOT 3 s on the gateway to switch
 Online/Offline. Copy `Esp32/Gateway/secrets.example.h` to `secrets.h` first if you use a private broker.
 
-**Not yet compiled or run on real boards.** `npm test` checks the files against each other only.
+**3-output Total cabinet:** wiring and first start are in `Esp32/Smart_P10.md` section 14.
+
+All sketches compile on ESP32 core 2.0.17. The 3-output receiver has not been run on real panels yet;
+`npm test` checks the files against each other only.
 
 ## Match day
 

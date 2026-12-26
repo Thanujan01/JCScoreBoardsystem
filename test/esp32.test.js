@@ -45,8 +45,8 @@ function structSize(text, name) {
   return total;
 }
 
-test('the radio packet is 243 bytes', () => {
-  assert.equal(structSize(read(PROTO), 'Msg'), 243);
+test('the radio packet is 244 bytes', () => {
+  assert.equal(structSize(read(PROTO), 'Msg'), 244);
 });
 
 test('the radio packet stays inside the 250 byte ESP-NOW limit', () => {
@@ -58,10 +58,7 @@ test('the shared protocol file is copied unchanged into every sketch', () => {
   assert.equal(run.status, 0, run.stdout + run.stderr);
 });
 
-test('the 19 field names match the web app, in order', () => {
-  const names = [...read(PROTO).matchAll(/FIELD_NAMES\[[^\]]*\]\s*=\s*\{([\s\S]*?)\};/g)]
-    .flatMap((m) => [...m[1].matchAll(/"([^"]*)"/g)].map((s) => s[1]));
-  assert.deepEqual(names, FIELDS);
+test('the web app sends 19 values, as many as the radio protocol has', () => {
   assert.equal(defines(read(PROTO)).FIELD_COUNT, 19);
   assert.equal(hardwareFields(fresh()).length, 19);
 });
@@ -112,6 +109,7 @@ test('the receiver reads its identity from cabinet.h and not from the radio', ()
   assert.match(ino, /#include "proto\.h"/);
   assert.doesNotMatch(ino, /typedef struct __attribute__\(\(packed\)\) \{\s*uint8_t\s+magic/);
   assert.match(ino, /strncpy\(m\.id, CAB_ID/);
+  assert.match(ino, /m\.flags = NCH;/, 'the radio board must learn how many outputs it has');
   assert.doesNotMatch(ino, /strncpy\(nodeName, m\.name/);
   assert.doesNotMatch(ino, /getString\("name", nodeName/);
 });
@@ -232,7 +230,7 @@ test('a new match code makes the next score reset the radio board sequence', () 
 // ---- dashboard page (Esp32/Gateway/web_gw.h) ----
 const gwPage = () => read('Esp32/Gateway/web_gw.h');
 
-test('the page lists the same 19 score fields as proto.h, after "Typed message"', () => {
+test('the page lists the 19 score fields in the web app\'s order, after "Typed message"', () => {
   const m = gwPage().match(/var FIELDS=\[([^\]]*)\]/);
   assert.ok(m, 'no FIELDS array');
   const names = [...m[1].matchAll(/'([^']*)'/g)].map((x) => x[1]);
@@ -253,11 +251,10 @@ test('the page loads nothing from the internet', () => {
   assert.ok(!/url\(\s*["']?https?:/i.test(gwPage()));
 });
 
-test('the page shows a read-only "shows" label and hides the typed box unless the field is 0', () => {
+test('the page shows a read-only "shows" label', () => {
   const page = gwPage();
   assert.match(page, /id="shows"/);
   assert.match(page, /\.f\|\|\[0,0\]|d\.f\[/);
-  assert.match(page, /txtcard/);
 });
 
 test('the page warns about a duplicate id, an unreachable radio board, and a full table', () => {
@@ -271,4 +268,125 @@ test('the page switches mode with POST /mode and does not use the old /online ro
   const page = gwPage();
   assert.match(page, /post\('\/mode'/);
   assert.ok(!page.includes("'/online'"));
+});
+
+// ---- 3-output receiver (ESP32-S3) ----
+test('the Total cabinet splits into one row per output on the 3-output board', () => {
+  const text = read('Esp32/RX_panel/cabinet.h');
+  const total = cabinets().find((r) => r.id === 'TOTAL');
+  const split = Number(/#define CAB_SPLIT (\d+)/.exec(text)[1]);
+  assert.equal(split, 3);
+  assert.equal(total.py % split, 0);
+  assert.equal(text.match(/#define CAB_SPLIT/g).length, 1, 'only TOTAL is split');
+  assert.match(text, /#define CAB_FIRST_LINK\s+2/);
+});
+
+const pinRows = (path, name) => [...new RegExp(`${name}\\[NCH\\] = \\{([\\s\\S]*?)\\n\\};`).exec(read(path))[1]
+  .matchAll(/\{([\d,\s]+)\}/g)].map((m) => m[1].split(',').map(Number));
+
+test('the 3-output receiver uses the same pins as the bench sketch, all safe', () => {
+  const pins = pinRows('Esp32/RX_panel/driver_s3.h', 'PINS');
+  assert.equal(pins.length, 3);
+  assert.deepEqual(pins, pinRows('Esp32/ESP32 S3 3 channel/P10_3ch/config.h', 'OUT_PINS'));
+  const all = pins.flat();
+  assert.equal(new Set(all).size, 18);
+  // boot, USB, flash, PSRAM and UART0 pins; and only GPIO0..31 can be used by the scan
+  for (const p of all) assert.ok(p < 32 && ![0, 3, 19, 20, 26, 27, 28, 29, 30, 31].includes(p), `GPIO${p}`);
+});
+
+test('the page and proto.h agree on joined channels, output maps and tests', () => {
+  const page = gwPage(), proto = read(PROTO);
+  const maps = [...proto.match(/OUT_MAPS\[6\]\[MAX_CH\] = \{([\s\S]*?)\};/)[1].matchAll(/\{([^}]*)\}/g)]
+    .map((m) => m[1].split(',').map(Number));
+  assert.deepEqual(JSON.parse(page.match(/var MAPS=(\[.*?\]);/)[1]), maps);
+  assert.deepEqual(maps[1], [1, 0, 2], 'flip = 1 must keep meaning "A and B swapped"');
+  assert.equal(new Set(maps.map(String)).size, 6);
+
+  // linkSurf() turned into JavaScript, against the page's groups
+  const body = proto.match(/linkSurf\(int link, int c\) \{[^\n]*\n([\s\S]*?)\n\}/)[1];
+  const linkSurf = new Function('link', 'c', body);
+  const groups = JSON.parse(page.match(/var LG=(\[.*?\]);/)[1]);
+  for (let link = 0; link < 16; link++) {
+    for (let c = 0; c < 3; c++) {
+      const g = groups[link >> 2];
+      const want = (link & 3) && g.includes(c) ? g[0] : c;
+      assert.equal(linkSurf(link, c), want, `link ${link} channel ${c}`);
+    }
+  }
+  assert.equal([...page.match(/id="tp">([\s\S]*?)<\/div>/)[1].matchAll(/data-v=/g)].length, defines(proto).TEST_MAX + 1);
+});
+
+test('the page only offers channel C and the 3-output controls when a cabinet has them', () => {
+  const page = gwPage();
+  assert.match(page, /id="chC" style="display:none"/);
+  assert.match(page, /if\(CH>=nch\(d\)\)CH=0/);
+});
+
+test('bold travels in bit 7 of the font byte through all three sketches', () => {
+  const file = (name) => readFileSync(new URL(`../Esp32/${name}`, import.meta.url), 'utf8');
+  assert.match(file('shared/proto.h'), /#define FONT_BOLD 0x80/);
+  const rx = file('RX_panel/RX_panel.ino'), radio = file('Radio/cabinets.h'), page = file('Gateway/web_gw.h');
+  assert.match(rx, /m\.font = fontByte\(s\)/);
+  assert.match(rx, /setFontByte\(s, m\.font\)/);
+  assert.equal((rx.match(/m\.font == fontByte\(s\)/g) || []).length, 2);
+  assert.match(radio, /!strcmp\(k, "bold"\)/);
+  assert.match(radio, /x\["bold"\]/);
+  assert.match(page, /bld:'bold='/);
+  assert.match(page, /ss\.bold/);
+});
+
+// ---- power, heat and sure delivery (docs/superpowers/plans/2026-12-26-power-and-delivery.md) ----
+const sketch = (name) => read(`Esp32/${name}`).replace(/\r\n/g, "\n");
+
+test("every state sent waits for the cabinet's own answer, and gives up on a cabinet that is off", () => {
+  const radio = sketch('Radio/Radio.ino');
+  assert.match(radio, /static void sendState\(int i, uint8_t channels\)/);
+  assert.match(radio, /if \(sameState\(i, m\)\) waitAck\[i\] &= ~bit;/, 'an answer counts only when it reports what was sent');
+  const same = radio.slice(radio.indexOf('static bool sameState'), radio.indexOf('static void onSent'));
+  for (const part of ['m.serp', 'm.right', 'm.below', 'm.rev', 'm.custom', 'm.ord', 'm.flip', 'm.font', 'oldFont[i] & bit'])
+    assert.ok(same.includes(part), `an answer must also prove ${part}`);
+  assert.match(radio, /if \(!on \|\| tries\[i\] >= MAX_TRIES\) waitAck\[i\] = 0;/);
+  assert.doesNotMatch(radio + sketch('Radio/cabinets.h'), /nextRetry|retries/);
+});
+
+test('a repeated score is not written to flash', () => {
+  const link = sketch('Radio/uartlink.h'), cabs = sketch('Radio/cabinets.h');
+  const cmdScore = link.slice(link.indexOf('static void cmdScore'), link.indexOf('static void cmdSet'));
+  assert.match(cmdScore, /if \(differs\) markDirty\(\);/);
+  assert.equal((cmdScore.match(/markDirty/g) || []).length, 1);
+  assert.match(cabs, /offsetof\(Cab, rxUptime\)/, 'the uptime must not make every save a new one');
+  assert.match(cabs, /showsScore\(k, c\)/, 'a copy of the score is not stored with the cabinet');
+  assert.match(cabs, /SAVE_MAX_MS/);
+});
+
+test('a scrolling message is painted once, then copied', () => {
+  const rx = sketch('RX_panel/RX_panel.ino');
+  const frame = rx.slice(rx.indexOf('static void drawScrollFrame'), rx.indexOf('static void stepScroll'));
+  assert.match(frame, /if \(s\.strip\)/);
+  assert.match(frame, /sText\(/, 'without memory for the strip it must still draw');
+  assert.match(rx, /#define STRIP_MAX\s+24576/);
+  assert.match(frame, /if \(s\.stripOld\) stripBuild\(s\);/);
+  assert.match(rx, /s\.sz = sizeFor\(s\.msg, s\.msgPx, f\);\s*s\.stripOld = true;/, 'every new message or size must repaint it');
+});
+
+test('the boards sleep between jobs and run at 160 MHz, except the S3 receiver', () => {
+  const rx = sketch('RX_panel/RX_panel.ino'), radio = sketch('Radio/Radio.ino'), gw = sketch('Gateway/Gateway.ino');
+  for (const ino of [radio, gw]) assert.match(ino, /void setup\(\) \{\n  setCpuFrequencyMhz\(160\);/);
+  assert.match(rx, /void setup\(\) \{\n#if NCH == 2\n  setCpuFrequencyMhz\(160\);/, 'the S3 makes the panel clock with its CPU');
+  assert.match(rx, /xQueueReceive\(rxQueue, &it, pdMS_TO_TICKS\(idleMs\(\)\)\)/);
+  assert.match(radio, /xQueueReceive\(rxQueue, &it, pdMS_TO_TICKS\(2\)\)/);
+  assert.match(gw, /server\.enableDelay\(false\)/);
+  assert.match(gw, /\n  delay\(1\);/);
+  for (const ino of [rx, radio]) assert.match(ino, /WiFi\.setSleep\(false\);/, 'ESP-NOW must be listening all the time');
+});
+
+test('the match lookup never holds up the score, and a score lost on the wire is sent again', () => {
+  const match = sketch('Gateway/match.h'), link = sketch('Gateway/link.h'), page = sketch('Gateway/web_gw.h');
+  assert.match(match, /xTaskCreatePinnedToCore\(lookTask/);
+  const loop = match.slice(match.indexOf('static void matchLoop'));
+  assert.doesNotMatch(loop, /findMatch\(/, 'the slow part belongs in lookTask');
+  assert.match(link, /scoreCheck\(doc\["seq"\]/);
+  assert.match(match, /static void scoreCheck\(uint64_t radioSeq\)/);
+  assert.match(link, /j\.reserve\(/);
+  assert.match(page, /if\(!document\.hidden\)poll\(\)/);
 });

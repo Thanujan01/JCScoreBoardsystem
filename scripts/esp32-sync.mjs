@@ -7,6 +7,7 @@ const root = join(import.meta.dirname, '..', 'Esp32');
 const SHARED = [
   ['shared/proto.h', ['RX_panel', 'Radio', 'Gateway']],
   ['shared/fonts.h', ['RX_panel', 'Radio', 'Gateway']],
+  ['shared/fonts_win.h', ['RX_panel']],
 ];
 const check = process.argv.includes('--check');
 let bad = 0;

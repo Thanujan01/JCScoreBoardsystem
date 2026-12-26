@@ -6,7 +6,9 @@
 
      web app -> HiveMQ -> THIS BOARD -> UART -> radio board -> ESP-NOW -> cabinets
 
-   DOES   * its own network (P10-CONTROL) with the dashboard, always
+   DOES   * its own network (P10-CONTROL) with the dashboard in Offline mode (and
+            until the router is joined); switched off once Online mode is connected,
+            then the dashboard is at the gateway's router address (serial monitor)
           * Online mode: joins the saved router, finds the match, receives
             the signed score and checks it
           * the dashboard: every cabinet by ID and name, its panel layout,
@@ -27,7 +29,6 @@
    ===================================================================== */
 #include <WiFi.h>
 #include <WebServer.h>
-#include <Preferences.h>
 #include "net.h"
 
 #define FONT_METADATA_ONLY 1             // the page needs font names and heights, not bitmaps
@@ -66,7 +67,7 @@ static void handleSet() {
   JsonDocument d;
   d["cmd"] = "set";
   d["id"] = id;
-  d["ch"] = constrain(server.arg("ch").toInt(), 0, NCH - 1);
+  d["ch"] = constrain(server.arg("ch").toInt(), 0, MAX_CH - 1);
   JsonObject a = d["a"].to<JsonObject>();
   for (int i = 0; i < server.args(); i++) {
     const String k = server.argName(i);
@@ -92,11 +93,12 @@ static void webBegin() {
   server.on("/", []() { server.send_P(200, "text/html", PAGE); });
   server.on("/devs", []() { sendAll(); });
   server.on("/fonts", []() {
-    String j = "["; j.reserve(600);
+    String j = "["; j.reserve(1200);
     for (int i = 0; i < GFONT_COUNT; i++) {
+      if (!fontExists(i)) continue;          // removed
       const GFontMeta &m = GFONT_META[i];
-      if (i) j += ",";
-      j += "{\"n\":\"" + String(m.name) + "\",\"h\":" + String(m.height)
+      if (j.length() > 1) j += ",";
+      j += "{\"i\":" + String(i) + ",\"n\":\"" + String(m.name) + "\",\"h\":" + String(m.height)
          + ",\"f\":" + String(m.first) + ",\"c\":" + String(m.count) + "}";
     }
     j += "]";
@@ -124,6 +126,7 @@ static void webBegin() {
   server.on("/save", []() { linkCommand("save", nullptr); sendAll(); });
   server.onNotFound([]() { server.sendHeader("Location", "/");
                            server.send(302, "text/plain", ""); });
+  server.enableDelay(false);               // loop() has its own pause
   server.begin();
 }
 
@@ -145,6 +148,7 @@ static void modeButton() {
 }
 
 void setup() {
+  setCpuFrequencyMhz(160);                 // cooler than 240, and fast enough for all of this
   Serial.begin(115200);
   delay(300);
   pinMode(MODE_BTN_PIN, INPUT_PULLUP);
@@ -174,4 +178,5 @@ void loop() {
     lastHello = millis();
     linkCommand("hello", nullptr);
   }
+  delay(1);                                // lets the processor rest
 }

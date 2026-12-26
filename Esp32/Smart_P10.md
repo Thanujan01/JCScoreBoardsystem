@@ -213,19 +213,23 @@ test. All grounds common with the ESP32.
 
 ### 4.1 Refresh
 
-- Runs on **`esp_timer`**, an ESP-IDF API that has not changed across core
-  versions, instead of the Arduino timer API (see §8.1).
-- `dispatch_method = ESP_TIMER_TASK` → the callback runs in **task context**, so
-  calling SPI from it is legal. You cannot safely call SPI from a hardware-timer
-  ISR; that constraint is why this choice matters.
+- **The tick is a hardware timer, the row work is a task on core 1** (changed
+  2026-12-16, §8.23). One hardware timer per channel (Arduino timers 2 and 3;
+  `esp_timer` owns group 0 timer 1) fires at exactly the row period. Its
+  interrupt, in IRAM, only wakes the `scan` task (core 1, priority 20, above
+  `loop()`), which does the SPI write, latch and address as before. SPI is
+  legal there; it is not legal in the interrupt itself.
+- `/d` on the serial monitor prints the clock, chip temperature and free memory, and the worst start delay of the scan task;
+  the sketch also warns by itself when a row starts more than a third of a
+  period late.
 - Per phase: pack framebuffer → SPI write → blank OE → latch → set address →
   unblank OE → schedule the blank.
-- **OE on-time is fixed** (95% of phase x brightness) via a one-shot timer, even
-  at full brightness. WiFi can delay the scan callback by tens of microseconds;
-  with a fixed on-time that makes a row slightly *darker*, which is invisible.
-  If OE instead stayed on "until the next callback", a late callback would make
-  that row *brighter* — and the eye catches that instantly as flicker bands
-  rolling down the panel. The 5% headroom is what buys the stability.
+- **At full brightness a row stays lit until the next row is latched.** Below
+  100% it is blanked early by a one-shot `esp_timer` (95% of phase x
+  brightness). The older note here, that a fixed 95% on-time made a late
+  callback dim a row, did not hold: the blank was timed from the end of the SPI
+  shift, so it always fell after the next tick and did nothing at full
+  brightness. What keeps rows even is a steady tick (above), not the blank.
 - **Phase length adapts** to panel count and SPI clock:
   `phaseUs = max(1200, shiftTime*2 + 250)`, so a long chain cannot starve
   itself. 1–8 panels ≈ 208 Hz, 16 ≈ 196 Hz, 32 ≈ 108 Hz. All flicker-free.
@@ -262,7 +266,8 @@ dashboard setting rather than a recompile.
 
 ### 4.4 Surfaces (dual-channel builds)
 
-A **Surface** is one logical picture that lands on one or two channels:
+A **Surface** is one logical picture that lands on one or more channels (three
+outputs and joining only two of them: §14):
 
 | Link mode | Result |
 |---|---|
@@ -277,34 +282,53 @@ refreshes faster and brighter than one very long chain would.
 
 ### 4.5 Fonts
 
-Four fonts live in **`fonts.h`**, selectable per surface from the dashboard.
-(Ten were shipped earlier; Arial 14, Arial Black 16, Arial Blk 16 L1, Arial
-Black 21, Droid Sans 24, Arial 38 bold and Comic 24 were removed on request.)
-The firmware has **one** decoder, because every font is stored the same way
-regardless of which generator produced it.
+Six fonts, selectable per surface from the dashboard, each with a **Bold** button.
+Fonts 2 and 3 are in `fonts.h`; 4 onward and the bold faces are in `fonts_win.h`, which only the
+receiver needs. The firmware has **one** decoder, because every font is stored the same
+way.
 
-| # | Font | Ink height | Codes | Bytes |
-|---|------|-----------|-------|-------|
-| 0 | System 5x7 | 7 | 32-126 | 755 |
-| 1 | Bodoni Blk 24 | 24 | 32-126 | 3897 |
-| 2 | Tahoma 32 | 44 | 32-126 | 12255 |
-| 3 | Times Serif | 41 | 32-126 | 11313 |
+| # | Font | Rows stored | Bold | Best from |
+|---|------|------|------|------|
+| 2 | Tahoma 32 | 44 | Tahoma Bold | 10 px |
+| 3 | Times Serif | 41 | Times New Roman Bold | 14 px |
+| 4 | Times New Roman | 67 | own bold face | 14 px |
+| 5 | Arial | 62 | own bold face | 12 px |
+| 7 | Bell MT | 70 | own bold face | 20 px |
+| 8 | Calisto MT | 63 | own bold face | 14 px |
 
-27.6 KB of flash with all four enabled. Each has a `FONT_USE_*` switch at the
-top of `fonts.h`; that list is the single source of the font order, so a
-dashboard index can never mean a different font on the receiver.
+**Removed on request (2026-12-25): 0 System 5x7, 1 Bodoni Blk 24, 6 Arial Black.** Their
+numbers stay empty, so the other fonts keep theirs. A cabinet that still has one saved gets
+Arial (`fontFix()` in `fonts.h`; Arial Bold for 1 and 6). A new cabinet starts with Arial.
+The 5x7 letters are kept as `LABEL_FONT`, only for the A1, A2 ... labels of Identify.
 
-**Times Serif is not Times New Roman.** Times New Roman is a licensed font and
-cannot be shipped. Font 3 is **Liberation Serif Regular 2.1.5** (SIL Open Font
-License 1.1; copyright Google 2010 / Red Hat 2012), which has Times New
-Roman's letter widths and a very close look, rasterised at 44 px em and
-thresholded at 110/255. It is not called "Liberation" because that is a
-Reserved Font Name. Attribution is in the `fonts.h` header. Regenerate with
-`genhdr.py` (it reads `genfonts.py`).
+About 280 KB of flash; the receiver then fills 81% of an ESP32 and 77% of an S3 app
+partition. `GFONT_META` in `fonts.h` sets the font order. **Add new fonts only at the
+end**: cabinets remember a font by its number.
+
+* **`fonts_win.h` is generated** by `scripts/esp32-fonts.py` (needs `pip install pillow`)
+  from the fonts installed in Windows, then copied by `node scripts/esp32-sync.mjs`. A
+  capital H is exactly 46 rows, so the Total wall at Fit shows it unscaled.
+* **Licences:** Times New Roman, Arial, Tahoma, Bell MT and Calisto MT belong
+  to Monotype and Microsoft. The bitmaps were made on a licensed PC for this scoreboard.
+  Check the licences before putting `fonts_win.h` in a public repository or selling
+  boards with it. Font 3, Times Serif, is the free look-alike: Liberation Serif Regular
+  2.1.5 (SIL OFL 1.1; Google 2010, Red Hat 2012), attribution in the `fonts.h` header.
+* **Bell MT's digits** are a quarter shorter than its capitals in the original. They are
+  drawn at capital height here, so a score fills the panel.
+* **Bold without a bold face** (no font needs it now): each stroke grows 1 LED to the right (2 from 24 px, 3 from
+  40 px) but always leaves one dark LED, so the holes in 8 and B stay open.
+* **Thin strokes:** below full size a stroke 1-3 rows thick can fall between two LED rows
+  and vanish (e reads as c, 4 as 1). For the `fonts_win.h` faces the painter lights the
+  best-covered LED of such a stroke. Fonts 2 and 3 do not need it.
+* **One line for all letters:** see 8.25.
+* **On the air:** bit 7 of the packet's `font` byte is bold. The packet is still 244 bytes,
+  protocol 8. A cabinet flashed before this shows its own last font (Times Serif) instead;
+  the dashboard then says which cabinets need `RX_panel` flashed again.
+* **Serial:** `/t N` font, `/k` bold on or off.
 
 **Font indexes changed** (the list got shorter), so the saved-font NVS key is
 now `fn4`; a font chosen before this change is not reinterpreted as a
-different font, the surface simply starts on font 0 once.
+different font, the surface simply starts on the default font once.
 
 Heights are the **measured ink extent**, not the name ("Tahoma 32" is 44 rows
 tall). Every font can be drawn at any pixel height - see 4.7 - so a tall font is
@@ -315,8 +339,6 @@ characters the font does not have.
 The transmitter defines `FONT_METADATA_ONLY` before including `fonts.h`, so it
 gets the names and heights for its dropdown and links **none** of the bitmaps.
 
-Capacity at font 0: one 32-px-wide panel fits **5 characters at 7 px tall or 2
-at 14 px**. Anything longer must scroll.
 
 ### 4.6 Panel order
 
@@ -386,17 +408,23 @@ the rows the message really lights, widened to at least the font's capital
 height (`H`, or `0` in digit-only fonts) so a lone `-` or `.` is not blown up
 to full height.
 
-*Resampling.* Each output pixel covers a rectangle of source pixels and lights
-if **any** of them is lit ("range-OR"). Consequences, all tested:
+*Resampling* (rewritten 2026-12-16, §8.24). Each output pixel is lit when at
+least half its area is ink, in exact integer arithmetic, with three rules:
 
-- an exact multiple of the font height is bit-identical to the old integer
-  scaling, so nothing that already worked changed;
-- shrinking cannot lose a one-pixel stroke (it comes out slightly bolder);
-- non-integer enlargement (e.g. the 5x7 font at 30 px) gives slightly uneven
-  strokes - 4 or 5 LEDs wide. Sizes that are a multiple of the font's cap
-  height look most even. Fonts are single-size bitmaps being resampled, not
-  hinted at each size, so small sizes of the serif fonts are rougher than
-  large ones.
+- **Overshoot fold.** A glyph that pokes at most `os` rows (about 1/16 of the cap
+  height, at least 1) past the cap line, and no further, has those rows read as
+  part of its cap row. Round and flat capitals and digits are then the same
+  height at every size.
+- **Edges pinned.** A glyph's first and last ink column land on whole LED
+  columns, so left and right stems round the same way and the same stem is
+  never 3 LEDs in one letter and 4 in the next (a spread of at most 1 remains
+  in a few sizes, in the other direction of rounding).
+- **Tips.** Below half size, the output row holding a glyph's own top or bottom
+  row lights on any ink, so the point of a V or 4 is not lost.
+
+An exact multiple of the font height is still bit-identical to integer scaling.
+Fonts are single-size bitmaps being resampled, not hinted at each size, so
+small sizes of the serif fonts are rougher than large ones.
 
 *Caveat.* The scale is derived from the current message, so adding a character
 that extends the ink (a descender, a slash) changes the scale a little. For a
@@ -526,7 +554,7 @@ disagree. **This struct must stay byte-identical in `TX_dashboard.ino` and
 | Choice | Reason |
 |---|---|
 | Whole-state pushes, never incremental | A dropped packet costs one late update instead of leaving a cabinet permanently out of step |
-| Retry failed unicasts 3x | ESP-NOW reports radio-level ack for unicast, so failure is detectable |
+| Send again until the cabinet itself answers with what was sent, up to 6x | The radio-level ack only says a packet arrived, not which channel shows what (§15.2) |
 | Re-push every 15 s | A receiver that reboots repairs itself with nobody touching the dashboard |
 | Receiver ignores an identical push | Otherwise every re-push would jerk a scrolling message back to its start |
 | Reboot detected by uptime going backwards | Uptime only ever climbs, so a lower figure proves a restart. Recovery ~100 ms instead of up to 16 s |
@@ -985,6 +1013,65 @@ host test compiled from a scratch directory.
 
 ---
 
+### 8.23 Flicker: the scan ran where Wi-Fi runs, and the score was written to flash
+
+Reported: "sometimes a little flickering". No instrument on the boards, so this
+is from reading the code; **not confirmed on hardware**.
+
+1. The scan was an `esp_timer` task callback. That task is pinned to core 0 with
+   the Wi-Fi driver and the ESP-NOW callbacks, and is outranked by the Wi-Fi
+   task. The receiver hears a discover every second, sends its own announce
+   every 3 s and takes a push every 15 s, each of which can hold the scan back.
+   A row is lit until the next row is latched, so a late tick lengthens one row
+   and shortens the next. The §4.1 claim that the blank timer made this
+   harmless was wrong (the blank fell after the next tick).
+2. `applyState()` scheduled `settingsSave()` 30 s after **every** state change,
+   which includes every ball, and it rewrote the message text. A flash write
+   stops the instruction cache for milliseconds, and the scan callback runs
+   from flash, so the panel froze with one row lit: one visible flash per ball.
+
+Fix: hardware-timer tick + scan task on core 1 (§4.1); the score is no longer
+saved or loaded, and a save is scheduled only when a **setting** differs
+(`sameSettings()`). Cost: after a power cut a cabinet is blank until the radio
+board's next push (a few seconds) instead of showing its old score. To check on
+hardware: leave the board running with Wi-Fi traffic and type `/d`; "worst start
+delay" should stay far below the period, and change the score a few times and
+watch for a blink 30 s later (there should be none).
+
+### 8.24 Fonts: the same size gave letters 1 px apart
+
+Reported: raising the size gave two letters of different size, 1 px apart.
+Measured with the painter ported to Node on the real tables
+(`scripts/font-sim.mjs`). Two causes:
+
+1. **Height.** In Tahoma the round glyphs (0 3 6 8 9 O C S) span source rows
+   3-35 and the flat ones (1 4 7 H E I) rows 4-34, a row of overshoot top and
+   bottom. The scale window covered the overshoot, so at 18 px the digits came
+   out `18,17,18,18,17,17,18,17,18,18` rows tall. Other fonts have no overshoot.
+2. **Stem width.** Each glyph was stretched over its own width with "light if any
+   source pixel is lit", so a stem met the LED grid at a different fraction in
+   each letter: 3 LEDs in one, 4 in the next. The stem width of the left and right
+   stems of Tahoma was off by 1 or more LEDs in 17 of 25 sizes from 8 to 32 px.
+
+Fix: §4.7 (overshoot fold, pinned edges, area coverage). Now height spread is 0
+at every size from 5 to 40 px in all fonts, and the Tahoma stem spread is 1 LED in
+2 of 33 sizes. Pinned by `test/fonts.test.js`, which was checked to fail with the
+fold switched off.
+
+### 8.25 Fonts: some letters stood 1 px higher or lower than others
+
+Reported with "Thanujan". Measured in every font: the round small letters (a c e m n o r s)
+are stored one row taller than the flat ones (u v w x z), so at about half of all sizes
+their tops landed one LED higher. Bell MT b and v ended one LED above the bottom line, and
+Times Serif V and W did at a few sizes.
+
+Fix, in `RX_panel.ino`: each font has shared lines (bottom of letters, top of small letters,
+top of tall letters, bottom of tails). `linesFor` rules (`topLine`, `botLine`) say which a
+letter belongs to, `snapTop`/`snapBot` move a glyph that misses its line by a row onto it,
+and `cutsFor` puts every line on a whole LED row and scales evenly in between. The height
+asked for is unchanged. A test checks every letter and digit in all fonts, normal and bold,
+from 7 to 46 px.
+
 ## 9. Verification — how this code is actually checked
 
 **A host compiler cannot see three whole classes of failure in this project.**
@@ -1128,7 +1215,7 @@ web app -> HiveMQ topic jcsb/v1/<match code>/hw -> TX (router Wi-Fi) -> ESP-NOW 
 
 ---
 
-## 13. Two-board transmitter and ID-based cabinets (protocol v7)
+## 13. Two-board transmitter and ID-based cabinets (protocol v8)
 
 The v6 single transmitter (`original/single_board_v6/`) did Wi-Fi, MQTT, the
 setup page and ESP-NOW on one chip, so ESP-NOW had to follow the router's
@@ -1142,25 +1229,151 @@ web app -> HiveMQ -> GATEWAY (S3) --UART 460800--> RADIO (S3) --ESP-NOW ch 1--> 
 
 | Part | Folder | Owns |
 |---|---|---|
-| Gateway board | `Gateway/` | AP `P10-CONTROL` (always), router, Firestore match lookup, MQTT, Ed25519 check, dashboard |
+| Gateway board | `Gateway/` | AP `P10-CONTROL` (Offline mode, or until the router is joined; off while Online and connected, then use the router address shown on the serial monitor), router, Firestore match lookup, MQTT, Ed25519 check, dashboard |
 | Radio board | `Radio/` | ESP-NOW on channel 1 only, cabinets by ID, settings and last score in flash |
 | Cabinet | `RX_panel/` | one P10 cabinet: ID, name, shown field and first grid set in `cabinet.h` |
-| Shared | `shared/` | `proto.h`, `fonts.h`; `npm run check:esp32` fails if a copy differs |
+| Shared | `shared/` | `proto.h`, `fonts.h`, `fonts_win.h` (receiver only); `npm run check:esp32` fails if a copy differs |
 
 * **Identity:** a cabinet is its ID (`TOTAL`, `BOWLN`, ...; 1-7 characters), not its MAC.
   Replacing a dead board with one flashed with the same `CAB_PRESET` takes over the slot.
 * **Fixed channel:** the radio board never joins Wi-Fi, so ESP-NOW stays on channel 1.
-* **Packet:** 243 bytes (`Msg`, protocol 7). All receivers and the radio board must be
+* **Flip A/B:** the dashboard switch "Swap outputs A and B" (stored per cabinet, `flip` in
+  `Msg`, protocol 8) makes channel A drive the second socket and B the first, for
+  ribbons plugged in the wrong way round. No re-wiring or reflash. The receiver
+  swaps its pin/SPI-bus pointers live (`applyFlip()`) and saves the choice.
+* **Packet:** 244 bytes (`Msg`, protocol 8). All receivers and the radio board must be
   reflashed together; a v6 packet is ignored.
 * **The shown score field is fixed in the cabinet's code**, so the dashboard shows it
   read-only. The typed-message box appears only when the field is 0.
 * **Failure behaviour:** gateway or internet down: the radio board keeps the last score and
   re-pushes it every 15 s. Radio board down: panels keep what they last drew. A restarted
   cabinet is sent its state within one announce (3 s).
-* **UART:** one JSON object per line, longest accepted line 1536 bytes (`LINK_LINE_MAX`).
+* **UART:** one JSON object per line, longest accepted line 2048 bytes (`LINK_LINE_MAX`).
   Messages are listed in `shared/proto.h`.
 * **Credentials:** copy `Gateway/secrets.example.h` to `secrets.h` (git-ignored). Without
   it the public broker is used and the dashboard password is made from the board's own
   address and printed on the serial monitor at 115200.
 * **Not yet compiled or run on hardware.** The tests in `test/esp32.test.js` check the
   files against each other (sizes, names, commands, routes), not against a compiler.
+
+---
+
+## 14. Three-output receiver (ESP32-S3) and the Total cabinet (added 2026-12-25)
+
+`RX_panel/` is one sketch for two boards. The board chosen in the Arduino IDE picks
+the driver; radio, drawing, settings and serial console are the same code.
+
+| Board in the IDE | Outputs | Driver | Core |
+|---|---|---|---|
+| ESP32 Dev Module | A, B | `driver_esp32.h` (one SPI bus each) | 2.0.x |
+| ESP32S3 Dev Module, USB CDC On Boot: Enabled | A, B, C | `driver_s3.h` (all three shifted together) | built on 2.0.17; written for 3.x too |
+
+`driver_s3.h` is the scan from the bench sketch `ESP32 S3 3 channel/P10_3ch`.
+
+### 14.1 Wiring the Total cabinet (4 x 3 panels, 1280 x 480 mm)
+
+One ribbon per row, four panels in each chain, instead of twelve in one chain.
+
+| Row | Channel | OE 1 | A 2 | B 4 | CLK 8 | LAT 10 | DATA 12 | GND 3 |
+|---|---|---|---|---|---|---|---|---|
+| top | A, socket 1 | GPIO4 | GPIO5 | GPIO6 | GPIO7 | GPIO15 | GPIO16 | GND |
+| middle | B, socket 2 | GPIO17 | GPIO18 | GPIO8 | GPIO9 | GPIO10 | GPIO11 | GND |
+| bottom | C, socket 3 | GPIO1 | GPIO2 | GPIO12 | GPIO13 | GPIO14 | GPIO21 | GND |
+
+By default the ribbon enters each row at its **left** panel, seen from the front.
+Entering at the right: turn on "Chain starts at the right" for that channel.
+
+1. `#define CAB_PRESET 1` in `cabinet.h`, board ESP32S3 Dev Module, flash.
+2. The board starts as A + B + C stacked, 4 x 1 each, showing the Total. `CAB_SPLIT`
+   does this; the same preset on a 2-output board still drives 4 x 3 from channel A.
+3. Switch the old Total board off before the new one goes on: two boards with one ID
+   show as DUPLICATE and the first one is kept.
+4. On the dashboard press **Test pattern: Identify**. The wall must match the
+   grid on the page: with ribbons entering at the left, A4 A3 A2 A1 on top, then B4-B1,
+   then C4-C1 (number 1 is the panel furthest from the board). Ribbons in the wrong sockets: Advanced, "Which socket each channel uses".
+
+### 14.2 What changed for every cabinet
+
+* **Test patterns:** Identify, All LEDs, Panel edges (`ident` 0-3; serial `/p N`). All
+  LEDs on draws the most power (about 4 A a panel).
+* **Dimming** below 100% is timed by a 20 kHz hardware interrupt, not an esp_timer on the
+  Wi-Fi core (same cause as §8.23).
+* **Scrolling:** a short message forced to scroll no longer shows its second copy popping
+  up inside the display.
+* A channel left without memory stays dark instead of crashing the board.
+
+### 14.3 Protocol: still version 8, still 244 bytes
+
+* A receiver reports its number of outputs in `flags` of every announce. 0 means 2, so a
+  receiver flashed before this change keeps working. (It treats test 2 and 3 as Identify.)
+* `linkMode`: bits 0-1 separate / side by side / stacked / mirror, bits 2-3 which channels:
+  all, A+B, B+C, A+C. `flip` is a row of `OUT_MAPS`; 1 is still "A and B swapped".
+* **Flash the radio board and the gateway together** with the first 3-output receiver:
+  the UART message has a third channel in it.
+* The radio board stores cabinets in a new format (`k0`..`k18`). On its first start it has
+  no cabinets; each one that is on reports its own settings and is listed again in
+  seconds. Do this with the cabinets powered.
+* When an ID comes back with a different number of outputs, the radio board drops the
+  saved layout and takes the new board's.
+
+### 14.4 How it was checked
+
+* Receiver (both boards), radio and gateway compile on core 2.0.17.
+* The real sketches were built for a PC and joined by a simulated radio, with panels
+  simulated from the bits on the pins (§2). The 3-output Total wall is LED for LED the
+  picture the old 4 x 3 board draws, in all four fonts. Also: patterns, socket maps,
+  dimming, partial joins, chains of different length, board swap, restart from flash, and
+  a receiver with the old firmware beside new ones. Four deliberate breakages were caught.
+* `npm test` checks the pins, link modes and maps against each other.
+* **Not run on hardware yet.** Bring-up order: one panel on socket 1, then row A, then B and
+  C, then the whole cabinet; look for speckle (lower the panel clock) and flicker (serial `/d`).
+
+## 15. Power, heat and sure delivery (added 2026-12-26)
+
+Flash all three sketches. Order does not matter: old and new boards work together, and
+saved settings are kept.
+
+### 15.1 Cooler boards
+
+* The Radio and receiver loops used to spin without a pause. They now sleep until a packet
+  comes (which wakes them at once) or the next job is due: 2 ms at most on the Radio board,
+  5 ms on a receiver.
+* Radio, Gateway and the 2-output ESP32 receiver run at 160 MHz. **The S3 receiver stays at
+  240**: its processor makes the panel clock, so a slower one would lower the refresh rate.
+* Datasheet figures for an ESP32-S3 (v2.2, table 5-9, radio not counted): one core busy at
+  240 MHz 65.9 mA, idle at 160 MHz 42.3 mA. Not measured on these boards.
+* A scrolling message is painted once and then copied, not painted twice at every step. It
+  takes up to 24 KB while it scrolls; when memory is short it is painted as before.
+* Wi-Fi power saving stays off and transmit power stays full. Both would cost delay or range.
+* **The LEDs use far more than all the boards together.** Brightness is the setting that
+  really lowers power and heat: turn it down at night, and do not leave "All LEDs" on.
+
+### 15.2 Sure delivery
+
+* The Radio board waits for each cabinet's own answer and compares it with what was sent.
+  Unanswered channels are sent again after 200, 400, 800 ms, then every second, 6 times at
+  most; after 30 ms when the radio itself reports the failure. The push every 15 s remains.
+* Before, one channel's success cancelled the retry of another, so a lost packet could wait
+  15 s; and a cabinet switched off during play was called about 20 times a second for ever.
+* Gateway: if the Radio board reports another score number than ours, the score is sent
+  again (within 3 s). The match lookup runs in its own task, so it no longer holds up a
+  score. After a lost MQTT connection it tries again after 2, 4, 8, then every 15 s.
+* The Radio board writes flash only for a real change, not for every repeated score. After
+  going back to older firmware, score cabinets start empty until the next score arrives.
+
+### 15.3 How it was checked
+
+Real sketches in the PC simulation (§2), before and after:
+
+| | Before | After |
+|---|---|---|
+| Radio packets in 30 s with one cabinet switched off | 620 | 34 |
+| Score shown, 20% of packets lost: 95% within | 15 s | 0.2 s |
+| Two quick setting changes, 30% lost: missing after 4 s | 66 of 200 | 0 of 200 |
+| Flash writes, same score for 10 min | 60 | 0 |
+| One scroll step (PC time) | 0.465 ms | 0.025 ms |
+
+Panel pictures are identical to the firmware before, LED for LED. Old Radio with new
+receiver, new Radio with old receiver, and a restart from settings saved by the old firmware
+all work. **Not run on hardware yet**: after flashing, type `/d` on a receiver once it is
+warm and note the temperature, and watch for flicker.

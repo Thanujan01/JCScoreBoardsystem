@@ -23,7 +23,7 @@ const LIT = {
 const CELL = 14.5;
 const NARROW = { '.': 4.5, '/': 10 };
 
-export default function Digits({ value, slots = 0, className = '' }) {
+export default function Digits({ value, slots = 0 }) {
   const text = String(value);
   const digitCount = [...text].filter((c) => c in LIT).length;
   const chars = [...' '.repeat(Math.max(0, slots - digitCount)), ...text];
@@ -45,7 +45,7 @@ export default function Digits({ value, slots = 0, className = '' }) {
   const width = x - (CELL - 12);
 
   return (
-    <svg className={`digits ${className}`} viewBox={`0 0 ${width} 20`} style={{ '--ratio': width / 20 }} role="img" aria-label={text.trim()}>
+    <svg className="digits" viewBox={`0 0 ${width} 20`} style={{ '--ratio': width / 20 }} role="img" aria-label={text.trim()}>
       {cells}
     </svg>
   );

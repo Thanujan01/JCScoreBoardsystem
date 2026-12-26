@@ -4,7 +4,7 @@ const env = import.meta.env;
 const project = env.VITE_FIREBASE_PROJECT_ID;
 
 // The scorer records the match code here; anyone may read it. The LED
-// transmitter reads the same address (Esp32/TX_dashboard/cloud.h).
+// gateway reads the same address (Esp32/Gateway/match.h).
 const CURRENT = `https://firestore.googleapis.com/v1/projects/${project}/databases/(default)/documents/liveScores/current`;
 
 // An old style link, with the code after "#watch=".

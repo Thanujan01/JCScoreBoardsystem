@@ -1,85 +1,61 @@
 /* =====================================================================
-   RX_panel.ino   --  RECEIVER, DUAL CHANNEL
-   Drives TWO independent chains of P10 panels (channel A and channel B)
-   and takes its text and settings over ESP-NOW from TX_dashboard.ino,
-   which is a second ESP32 with no panels attached.
+   RX_panel.ino   --  RECEIVER, one per cabinet
+   Drives two chains of P10 panels on an ESP32 (channels A and B) or three on
+   an ESP32-S3 (A, B and C), and takes its text and settings over ESP-NOW from
+   the radio board (Radio.ino).
 
-   Flash this UNCHANGED to every receiver. They are told apart by their
-   MAC addresses, which the transmitter learns by itself, and each one is
-   named from the dashboard. Nothing here needs editing per board.
+   ONE SKETCH, TWO BOARDS. Pick the board in the Arduino IDE:
+     ESP32 Dev Module     2 outputs   wiring in driver_esp32.h   core 2.0.x
+     ESP32S3 Dev Module   3 outputs   wiring in driver_s3.h      core 2.0.17 or 3.x
+                          (USB CDC On Boot: Enabled)
+   Before each flash set CAB_PRESET in cabinet.h: that is who this board is.
 
-   FOUR LINK MODES per receiver, set from the dashboard:
-     Separate      A and B are two independent displays
-     Side by side  one wide display, A left, B right
+   LINK MODES, set from the dashboard:
+     Separate      every channel is its own display
+     Side by side  one wide display, A left
      Stacked       one tall display, A on top
-     Mirror        B repeats what A shows
+     Mirror        the others repeat what A shows
+   With three outputs, two can be joined and the third left on its own.
 
-   It also works completely on its own: the last message and all settings
-   live in flash, so a receiver that loses the transmitter keeps
-   displaying, and serial control still works over USB.
+   It also works completely on its own: all settings live in flash, so a
+   receiver that loses the radio board keeps displaying what it has, and
+   serial control still works over USB. The SCORE is not kept in flash (a
+   flash write makes the panel flash): after a power cut the radio board
+   sends it again within a few seconds.
 
-   WIRING
-   ------
-                 CHANNEL A                 CHANNEL B
-     OE   pin 1       GPIO22                  GPIO26
-     A    pin 2       GPIO32                  GPIO27
-     B    pin 4       GPIO33                  GPIO21
-     CLK  pin 8       GPIO18  (VSPI)          GPIO14  (HSPI)
-     LAT  pin 10      GPIO4                   GPIO25
-     DR   pin 12      GPIO23  (VSPI)          GPIO13  (HSPI)
-     GND  pin 3       GND                     GND
-
-   Each channel's first panel gets its own ribbon from the ESP32;
-   panels after it chain OUT -> IN exactly as before.
-   Power every panel in PARALLEL from the supply (about 4 A per panel at
-   full white). Never chain power through a panel. All grounds common,
-   including the ESP32 ground to BOTH ribbons.
-   GPIO14 pulses briefly at power-up on the ESP32, so channel B may flash
-   for a moment while booting. That is harmless.
+   Each channel's first panel gets its own ribbon from the board; panels after
+   it chain OUT -> IN. Power every panel in PARALLEL from the supply (about 4 A
+   per panel at full white). Never chain power through a panel. All grounds
+   common, including the board's ground to EVERY ribbon.
 
    WHICH PANEL IS WHICH
-   --------------------
-   Press "Identify panels". Every panel shows its label (A1, A2 ... B1,
-   B2 ...). Compare with the numbers drawn on the dashboard and flip the
-   path switches for that channel until they match.
+   Press "Identify" on the dashboard. Every panel shows its label (A1, A2 ...
+   B1 ... C1 ...). Compare with the numbers drawn on the dashboard and flip the
+   path switches for that channel, or tap two panels to swap them.
+
+   FILES  proto.h fonts.h fonts_win.h (copies of Esp32/shared/), cabinet.h, panel.h,
+          driver_esp32.h, driver_s3.h - all in this folder
    ===================================================================== */
 
-#include <Arduino.h>
-#include <SPI.h>
-#include "esp_timer.h"
-#include "driver/gpio.h"
-#include "soc/gpio_struct.h"   // direct OE register writes from an ISR
 #include <WiFi.h>
 #include <Preferences.h>
-#include "fonts.h"   // glyph tables - MUST be in the same sketch folder
 #include <esp_now.h>
 #include <esp_wifi.h>
 #include "esp_idf_version.h"
+#include "fonts.h"      // glyph tables
+#include "proto.h"      // radio protocol, same file in every sketch
+#include "panel.h"      // board choice, panel facts, types (all types live there:
+                        // the Arduino builder puts prototypes before the first function)
+#include "cabinet.h"    // WHO THIS BOARD IS: set CAB_PRESET there
+#if NCH == 3
+  #include "driver_s3.h"
+#else
+  #include "driver_esp32.h"
+#endif
 
 /* =====================================================================
    1. CONFIGURATION
    ===================================================================== */
-#include "proto.h"      // radio protocol v7, same file in every sketch
-#include "cabinet.h"    // WHO THIS BOARD IS: set CAB_PRESET there
-
-struct Pins { int oe, a, b, clk, lat, data; };
-static const Pins PINS[NCH] = {
-  { 22, 32, 33, 18,  4, 23 },  // channel A  (VSPI: clk 18, data 23)
-  { 26, 27, 21, 14, 25, 13 },  // channel B  (HSPI: clk 14, data 13)
-};
-
-#define PANEL_W    32
-#define PANEL_H    16
-#define SCAN        4
-
-// Measured on your panel. Do not change without retesting.
-#define OE_ON_HIGH          1
-#define DATA_ON_LOW         1
-#define SPI_EDGE_MODE       SPI_MODE0
-#define ROWMAP_INTERLEAVED  1
-#define SECTION_HIGH_FIRST  1
-#define COLBLOCK_OUTER      1
-
 // This receiver runs NO access point. The radio board sits on one fixed
 // channel (ESPNOW_CHANNEL in proto.h) and never leaves it, so a receiver
 // normally finds it at once. If it is not heard, the receiver tries the other
@@ -87,91 +63,40 @@ static const Pins PINS[NCH] = {
 #define TX_SILENT_MS   10000     // no radio board for this long: start looking
 #define HOP_MS         1300      // listen on each channel (radio board calls every 1000)
 
-// The Msg type and the protocol constants live in proto.h, included above
-// every function: the Arduino builder inserts generated prototypes before the
-// first function definition, so a type used in a signature must exist by then.
-
 // A received packet waiting for loop(). See onRecv().
 typedef struct { uint8_t mac[6]; Msg m; } RxItem;
 
-static const int PHASES         = SCAN;
-static const int ROWS_PER_PHASE = PANEL_H / SCAN;
-
-/* =====================================================================
-   2. CHANNEL STATE
-   ===================================================================== */
-struct Chan {
-  const Pins *pin;
-  SPIClass   *spi;
-  // geometry
-  int panelsX, panelsY, nPanels;
-  int bytesRow, bytesPhase;
-  int logW, logH;
-  // cable path
-  bool serp, right, below, rev;
-  // Grid cell -> chain position. The four switches above only BUILD this
-  // table; after that it is the single source of truth, and it can be
-  // hand-edited from the dashboard so any physical arrangement can be
-  // described without re-cabling. It is always a permutation of
-  // 0..nPanels-1 - anything else would index outside the framebuffer.
-  uint8_t ord[MAX_PANELS];
-  bool    custom;             // true once the table was hand-edited
-  // framebuffers. fbShow is volatile because the scan task latches it
-  // while the foreground may be swapping it.
-  uint8_t *bufA, *bufB, *txbuf;
-  uint8_t *volatile fbShow;
-  uint8_t *fbDraw;
-  // scan
-  volatile int      phase;
-  volatile int      brightness;
-  volatile uint32_t phaseUs;
-  volatile bool     scanEnabled;
-  volatile bool     scanBusy;      // set while a scan callback is running
-  bool              timerRun;
-  // cached in DRAM so the blank callback never touches flash: reading
-  // PINS[] (which lives in .rodata) from an ISR crashes when the flash
-  // cache is disabled.
-  int               oePin;
-  bool              oeOffLevel;
-  esp_timer_handle_t tScan, tBlank;
-};
-
-// A surface is one logical picture that lands on one or two channels.
-// (Defined here, before any function, so the Arduino IDE's auto-generated
-// prototypes can see these types.)
-struct Place { Chan *c; int ox, oy; };
-
-// A size is "px output rows for h source rows starting at source row top".
-// The source window is the ink of the message (see sizeFor), so px is the
-// height of the lit text itself, not of the font's line box.
-struct Sz { int px, h, top; };
-
-struct Surf {
-  Place    pl[NCH];
-  int      nPl;
-  int      W, H;
-  char     msg[200];
-  int      sizePx, modeSel, msgPx;   // sizePx 0 = fit the surface
-  int      msgTop, msgH;             // source-row window of the message ink
-  int      yOff;                     // rows moved from centre, + is down
-  int      font;                 // index into GFONTS[]
-  bool     scrolling;
-  int      scrollX, scrollMs;
-  uint32_t lastScroll;
-};
-
-static Chan ch[NCH];
-
-// Row offset is a signed byte on the wire; -128 is not used so that it can be negated.
-static inline int clampY(long v) { return v < -127 ? -127 : (v > 127 ? 127 : (int)v); }
-static SPIClass spiBus0(VSPI), spiBus1(HSPI);
-
-static volatile uint32_t spiHz = 4000000UL;
-static int  spiMHz     = 4;
-static bool identifyOn = false;
+static int  testMode   = 0;         // 0 off, 1 identify, 2 all LEDs on, 3 panel edges
 static int  selCh      = 0;         // channel the SERIAL console is editing
 static const char nodeName[CAB_NAME_LEN] = CAB_NAME;   // set in cabinet.h, never from the radio
 
+// The bold face of a font, or null when it has none.
+static inline const GFont *boldFace(int font) {
+  const GFont *b = &GFONTS_BOLD[fontExists(font) ? font : FONT_DEFAULT];
+  return b->name ? b : nullptr;
+}
+// LEDs added to every stroke when bold is on but the font has no bold face.
+static inline int boldPx(const Surf &s) {
+  if (!s.bold || boldFace(s.font)) return 0;
+  return s.msgPx < 24 ? 1 : (s.msgPx + 8) / 16;
+}
+// Font and bold in the one byte that travels (see FONT in proto.h).
+static inline uint8_t fontByte(const Surf &s) { return (uint8_t)(s.font | (s.bold ? FONT_BOLD : 0)); }
+static void setFontByte(Surf &s, uint8_t v) {
+  v = fontFix(v);
+  s.font = v & ~FONT_BOLD;
+  s.bold = (v & FONT_BOLD) != 0;
+}
+
+// The size record of a surface's current message (see resolvePx).
+static inline Sz szOf(const Surf &s) {
+  Sz z = s.sz;
+  z.sm = boldPx(s);
+  return z;
+}
+
+// Row offset is a signed byte on the wire; -128 is not used so that it can be negated.
+static inline int clampY(long v) { return v < -127 ? -127 : (v > 127 ? 127 : (int)v); }
 
 /* =====================================================================
    4. CHANNEL DRAWING  (a channel's own pixels, grid mapping included)
@@ -235,13 +160,14 @@ static inline void chanPixel(Chan &c, int cx, int cy, bool on) {
 }
 
 static inline void chanLogPixel(Chan &c, int lx, int ly, bool on) {
-  if (lx < 0 || ly < 0 || lx >= c.logW || ly >= c.logH) return;
+  if (!c.fbDraw || lx < 0 || ly < 0 || lx >= c.logW || ly >= c.logH) return;
   int gx = lx / PANEL_W, gy = ly / PANEL_H;
   int ox = lx % PANEL_W, oy = ly % PANEL_H;
   chanPixel(c, gridToModule(c, gx, gy) * PANEL_W + ox, oy, on);
 }
 
 static void chanClear(Chan &c, bool on) {
+  if (!c.fbDraw) return;                  // channel disabled for lack of memory
   memset(c.fbDraw, on ? 0xFF : 0x00, (size_t)PANEL_H * c.bytesRow);
 }
 
@@ -251,6 +177,7 @@ static void chanPresent(Chan &c) {
   // draw path here clears first (drawStatic, stepScroll, drawIdentify), and
   // copying into the buffer an in-flight scan callback may still be reading
   // is exactly the tear that double buffering is supposed to remove.
+  if (!c.fbDraw) return;
   uint8_t *t = c.fbShow;
   c.fbShow = c.fbDraw;
   c.fbDraw = t;
@@ -259,50 +186,39 @@ static void chanPresent(Chan &c) {
 /* =====================================================================
    5. SURFACES  (what the application draws on)
    =====================================================================
-   A surface is one logical picture that lands on one or two channels.
-     Separate:      two surfaces, one per channel
-     Joined/Mirror: one surface placed on both channels
+   A surface is one logical picture that lands on one or more channels. It
+   lives in the sf[] entry of its first channel (linkSurf in proto.h), so a
+   channel that is not joined keeps its own message in every link mode.
    ===================================================================== */
 static Surf sf[NCH];
-static int  nSurf    = 1;
-static int  linkMode = 0;        // 0 separate, 1 side by side, 2 stacked, 3 mirror
-static const int GAP_PX = 10;
+static int  linkMode = 0;        // see LINK MODE in proto.h
+static const int GAP_PX = 10;    // smallest gap between two copies of a scrolling message
+
+static inline int  surfIndexFor(int c) { return linkSurf(linkMode, c); }
+static inline bool surfUsed(int i)     { return surfIndexFor(i) == i; }
+
+static void stripFree(Surf &s) { free(s.strip); s.strip = nullptr; }
 
 static void relayout() {
-  Chan &a = ch[0], &b = ch[1];
-  if (linkMode == 0) {
-    nSurf = 2;
-    for (int i = 0; i < NCH; i++) {
-      sf[i].nPl = 1;
-      sf[i].pl[0] = Place{ &ch[i], 0, 0 };
-      sf[i].W = ch[i].logW;
-      sf[i].H = ch[i].logH;
+  const int dir = linkMode & 3;
+  for (int i = 0; i < NCH; i++) {
+    if (!surfUsed(i)) { stripFree(sf[i]); continue; }
+    Surf &s = sf[i];
+    s.nPl = 0; s.W = 0; s.H = 0;
+    for (int c = 0; c < NCH; c++) {
+      if (surfIndexFor(c) != i) continue;
+      int ox = 0, oy = 0;
+      if (dir == 1)      { ox = s.W; s.W += ch[c].logW; s.H = max(s.H, ch[c].logH); }
+      else if (dir == 2) { oy = s.H; s.H += ch[c].logH; s.W = max(s.W, ch[c].logW); }
+      else if (!s.nPl)   { s.W = ch[c].logW; s.H = ch[c].logH; }   // alone, or the one being mirrored
+      s.pl[s.nPl++] = Place{ &ch[c], ox, oy };
     }
-    return;
-  }
-  nSurf = 1;
-  Surf &s = sf[0];
-  s.nPl = 2;
-  s.pl[0] = Place{ &a, 0, 0 };
-  if (linkMode == 1) {
-    s.pl[1] = Place{ &b, a.logW, 0 };
-    s.W = a.logW + b.logW;
-    s.H = max(a.logH, b.logH);
-  } else if (linkMode == 2) {
-    s.pl[1] = Place{ &b, 0, a.logH };
-    s.W = max(a.logW, b.logW);
-    s.H = a.logH + b.logH;
-  } else {
-    s.pl[1] = Place{ &b, 0, 0 };
-    s.W = a.logW;
-    s.H = a.logH;
   }
 }
 
-static inline int surfIndexFor(int c) { return linkMode == 0 ? c : 0; }
-
 static inline void sPixel(Surf &s, int x, int y, bool on) {
   if (x < 0 || y < 0 || x >= s.W || y >= s.H) return;
+  if (s.paint) { s.paint[y * s.stripRow + (x >> 3)] |= 0x80 >> (x & 7); return; }
   for (int i = 0; i < s.nPl; i++) {
     const Place &p = s.pl[i];
     chanLogPixel(*p.c, x - p.ox, y - p.oy, on);
@@ -323,12 +239,17 @@ static void sFillRect(Surf &s, int x, int y, int w, int h, bool on) {
 }
 
 // ---------------------------------------------------------------------
-// Fonts. Font 0 is the 5x7 that was always here; 1..N came from the
-// uploaded header files. All of them share one storage layout, so there
-// is exactly one decoder (see fonts.h for the format).
+// Fonts. All of them share one storage layout, so there is exactly one
+// decoder (see fonts.h for the format).
 // ---------------------------------------------------------------------
 static inline const GFont &gf(int i) {
-  return GFONTS[(i >= 0 && i < GFONT_COUNT) ? i : 0];
+  return GFONTS[fontExists(i) ? i : FONT_DEFAULT];
+}
+
+// The face a surface is drawn with.
+static inline const GFont &sfFace(const Surf &s) {
+  const GFont *b = s.bold ? boldFace(s.font) : nullptr;
+  return b ? *b : gf(s.font);
 }
 
 // Advance for one character. A code outside the font, or one the font
@@ -344,25 +265,58 @@ static inline int glyphW(const GFont &f, char c) {
 // Text is sized by TARGET PIXEL HEIGHT, not by an integer multiple, so a
 // 44 px font can be asked for at 30 px and actually land in 30 rows.
 //
-// Output pixel (ox,oy) covers the source rectangle
-//     [ox*w/outW, (ox+1)*w/outW)  x  [oy*F/px, (oy+1)*F/px)
-// and lights if ANY source pixel inside it is lit. Two properties of that
-// rule are the reason for it:
+// The fonts are one fixed bitmap each, so every other size is a resample:
+//   1. SHARED LINES. All letters stand on one bottom line, and small letters,
+//      tall letters and tails each share one line too. A glyph that misses its line
+//      by at most `os` rows (round letters are drawn a row taller than flat ones)
+//      is moved onto it, and every line is placed on a whole LED row, so no letter
+//      sits one LED higher or lower than its neighbours. See topLine(), botLine()
+//      and cutsFor(). The window in sizeFor() leaves the overshoot out.
+//   2. EDGES PINNED. The first and last ink column of a glyph are placed on
+//      whole LED columns (the ink is scaled to round(ink*px/h) columns), so a
+//      left stem and a right stem start on a column boundary and round alike.
+//   3. COVERAGE. An output pixel is lit when at least half of its area is ink,
+//      measured exactly in integers. When shrinking below half size a pixel
+//      on a glyph's own top or bottom row lights on any ink, so thin tips
+//      (the point of a V or a 4) survive.
+// An exact multiple of the font height is still bit-identical to integer
+// scaling.
 //
-//   * when px is an exact multiple k*F every range is exactly one source
-//     pixel, so the result is bit-identical to the old integer scaling -
-//     nothing that already worked changes;
-//   * when shrinking, a one-pixel stroke cannot fall between two sample
-//     points and disappear. It comes out slightly bolder instead, which
-//     on an LED wall is the right trade.
+// BOLD draws the font's own bold face. A font that has none is thickened: every
+// lit run in a row grows z.sm LEDs to the right, but always leaves one dark LED
+// before the next stroke, so the holes in 8, B and e do not fill up.
 // ---------------------------------------------------------------------
-static inline int scaleW(const GFont &f, int w, const Sz &z) {
-  (void)f;
-  int o = (w * z.px) / z.h;
-  return o > 0 ? o : 1;
+
+static inline int rnd2(int a, int b) { return (a * 2 + b) / (2 * b); }   // a / b rounded, a >= 0
+
+static GGeom glyphGeom(const GFont &f, char c, const Sz &z) {
+  GGeom g = { glyphW(f, c), 0, 0, 0, 0, 0 };
+  int adv = rnd2(g.w * z.px, z.h);
+  const int i = (int)(uint8_t)c - f.first;
+  if (i >= 0 && i < f.count && f.widths[i]) {
+    const int w = f.widths[i], bands = (f.height + 7) >> 3;
+    const uint8_t *gb = f.bits + f.offs[i];
+    const uint8_t lastMask = (f.height & 7) ? (uint8_t)((1u << (f.height & 7)) - 1) : 0xFF;
+    int l = -1, r = -1;
+    for (int x = 0; x < w; x++) {
+      uint8_t any = 0;
+      for (int b = 0; b < bands - 1; b++) any |= gb[x * bands + b];
+      any |= gb[x * bands + bands - 1] & lastMask;
+      if (any) { if (l < 0) l = x; r = x; }
+    }
+    if (l >= 0) {
+      g.w = w; g.l = l; g.inkSrc = r - l + 1;
+      g.inkOut = rnd2(g.inkSrc * z.px, z.h); if (g.inkOut < 1) g.inkOut = 1;
+      g.Lo = rnd2(l * z.px, z.h);
+      if (adv < g.Lo + g.inkOut) adv = g.Lo + g.inkOut;
+      adv += z.sm;                         // room for the thicker last stroke
+    }
+  }
+  g.adv = adv < 1 ? 1 : adv;
+  return g;
 }
 static inline int glyphOutW(const GFont &f, char c, const Sz &z) {
-  return scaleW(f, glyphW(f, c), z);
+  return glyphGeom(f, c, z).adv;
 }
 static inline int gapOut(const GFont &f, const Sz &z) {
   int g = (f.gap * z.px) / z.h;
@@ -385,21 +339,119 @@ static void inkRows(const GFont &f, char c, int *top, int *bot) {
       }
 }
 
+// The lines a character stands between, as source rows (-1 = it keeps its own).
+static inline bool isTail(char c) { return c == 'g' || c == 'j' || c == 'p' || c == 'q' || c == 'y'; }
+static inline bool isLow(char c)  { return c >= 'a' && c <= 'z'; }
+static inline bool isAlnum(char c) { return isLow(c) || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9'); }
+static int topLine(char c, const Sz &z) {
+  if (!isLow(c)) return z.capT;
+  switch (c) {
+    case 'b': case 'd': case 'f': case 'h': case 'k': case 'l': return z.ascT;
+    case 'i': case 'j': case 't': return -1;
+    default: return z.xT;
+  }
+}
+static inline int botLine(char c, const Sz &z) { return isTail(c) ? z.tailB : z.capB; }
+
+// The row a glyph's first (gt) or last (gb) ink row is moved to. Letters and
+// digits are moved both ways, signs only inwards.
+static int snapTop(const Sz &z, char c, int gt) {
+  const int line = topLine(c, z);
+  if (line < 0) return gt;
+  if (gt < line) return line - gt <= z.os ? line : gt;
+  return isAlnum(c) && gt - line <= z.os ? line : gt;
+}
+static int snapBot(const Sz &z, char c, int gb) {
+  const int line = botLine(c, z);
+  if (line < 0) return gb;
+  if (gb > line) return gb - line <= z.os ? line : gb;
+  return isAlnum(c) && line - gb <= z.os ? line : gb;
+}
+
 // Window for one message: the rows its letters actually light, widened to
 // at least the font's capital (or digit) height so that a message such as
 // "-" or "." is not blown up to full height. Returns px output rows for it.
 static Sz sizeFor(const char *str, int px, const GFont &f) {
+  Sz z = { px, f.height, 0, -1, -1, 0, 0, -1, -1, -1 };
+  int ht = 1 << 20, hb = -1;
+  inkRows(f, 'H', &ht, &hb);
+  if (hb < 0) inkRows(f, '0', &ht, &hb);
+  if (hb >= 0) {
+    z.capT = ht; z.capB = hb;
+    z.os = ((hb - ht + 1) + 8) >> 4;                 // about 1/16 of the cap height
+    if (z.os < 1) z.os = 1;
+    int t = 1 << 20, b = -1;
+    inkRows(f, 'x', &t, &b); if (b >= 0) z.xT = t;
+    t = 1 << 20; b = -1;
+    inkRows(f, 'h', &t, &b); if (b >= 0) z.ascT = abs(t - ht) <= z.os ? ht : t;
+    t = 1 << 20; b = -1;
+    inkRows(f, 'p', &t, &b); if (b >= 0) z.tailB = b;
+  }
   int top = 1 << 20, bot = -1;
-  for (const char *p = str; *p; p++) inkRows(f, *p, &top, &bot);
-  inkRows(f, 'H', &top, &bot);
-  if (bot < 0) inkRows(f, '0', &top, &bot);
-  Sz z;
-  z.px = px;
-  if (bot < 0) { z.h = f.height; z.top = 0; }
-  else         { z.h = bot - top + 1; z.top = top; }
+  for (const char *p = str; *p; p++) {
+    int gt = 1 << 20, gb = -1;
+    inkRows(f, *p, &gt, &gb);
+    if (gb < 0) continue;
+    const int et = snapTop(z, *p, gt), eb = snapBot(z, *p, gb);   // the rows it will really light
+    if (et < top) top = et;
+    if (eb > bot) bot = eb;
+  }
+  if (hb >= 0) {                                      // never narrower than a capital
+    if (ht < top) top = ht;
+    if (hb > bot) bot = hb;
+  }
+  if (bot >= 0) { z.h = bot - top + 1; z.top = top; }
   return z;
 }
-static inline Sz boxSz(const GFont &f, int px) { Sz z = { px, f.height, 0 }; return z; }
+
+// Cuts a glyph at its lines and puts each cut on a whole LED row. Between two
+// cuts it is scaled evenly. A line too close to the last one is left out.
+static void addCut(Cuts &k, const Sz &z, int s) {
+  const int o = rnd2((s - z.top) * z.px, z.h);
+  if (s > k.s[k.n - 1] && s < z.top + z.h && o > k.o[k.n - 1] && o < z.px) { k.s[k.n] = s; k.o[k.n] = o; k.n++; }
+}
+static Cuts cutsFor(char c, const Sz &z) {
+  Cuts k = { 1, { z.top }, { 0 } };
+  if (z.capT >= 0) {
+    const int t = topLine(c, z);
+    if (t >= 0) addCut(k, z, t);
+    if (z.xT >= 0 && isLow(c) && t != z.xT) addCut(k, z, z.xT);
+    addCut(k, z, z.capB + 1);
+    if (isTail(c) && z.tailB >= 0) addCut(k, z, z.tailB + 1);
+  }
+  k.s[k.n] = z.top + z.h; k.o[k.n] = z.px;            // the end, not counted in n
+  return k;
+}
+static inline Sz boxSz(const GFont &f, int px) { Sz z = { px, f.height, 0, -1, -1, 0, 0, -1, -1, -1 }; return z; }
+
+static inline bool srcBit(const uint8_t *col, int y) { return (col[y >> 3] >> (y & 7)) & 1; }
+
+// One source pixel as the painter sees it, with the glyph's first and last ink row
+// (gt, gb) moved to eT and eB: extra rows are folded in, a missing row is repeated.
+static inline bool srcEff(const uint8_t *col, int y, int gt, int gb, int eT, int eB) {
+  if (y < eT || y > eB) return false;
+  if (y == eT && gt < eT) { for (int k = gt; k <= eT; k++) if (srcBit(col, k)) return true; return false; }
+  if (y == eB && gb > eB) { for (int k = eB; k <= gb; k++) if (srcBit(col, k)) return true; return false; }
+  return srcBit(col, y < gt ? gt : y > gb ? gb : y);
+}
+
+// HAIRLINES. The 46-row fonts have strokes 1 to 3 rows thick. Drawn small, such a
+// stroke can fall across two LED rows, cover under half of each, and vanish: an e
+// turns into a c and a 4 into a 1. So below full size the whole glyph is measured
+// first, and where a thin stroke lit nothing its best-covered LED is lit.
+#define HAIR_ROWS 64
+#define HAIR_COLS 80
+#define HAIR_MIN  40                                  // 100 = the half LED that normally lights
+static uint8_t cv[HAIR_COLS][HAIR_ROWS];              // coverage; 100 or more is lit
+static inline bool thin(int p, int a, int b) {        // p between its two neighbours a and b
+  return a < 100 && b < 100 && p > a && p >= b && p + a + b >= HAIR_MIN;
+}
+static bool hairline(int x, int y, int w, int h) {
+  const int p = cv[x][y];
+  return p >= 100
+      || thin(p, y > 0 ? cv[x][y - 1] : 0, y < h - 1 ? cv[x][y + 1] : 0)
+      || thin(p, x > 0 ? cv[x - 1][y] : 0, x < w - 1 ? cv[x + 1][y] : 0);
+}
 
 static void sChar(Surf &s, int x, int y, char c, const Sz &z, bool on, const GFont &f) {
   int i = (int)(uint8_t)c - f.first;
@@ -408,37 +460,87 @@ static void sChar(Surf &s, int x, int y, char c, const Sz &z, bool on, const GFo
   if (!w || z.px < 1) return;              // space, or no glyph in this font
   const int bands = (f.height + 7) >> 3;
   const uint8_t *g = f.bits + f.offs[i];
-  const int outW = scaleW(f, w, z);
+  const GGeom q = glyphGeom(f, c, z);
+  if (!q.inkSrc) return;                   // a glyph with no ink at all
+
+  int gt = 1 << 20, gb = -1;
+  inkRows(f, c, &gt, &gb);
+  const int eT = snapTop(z, c, gt), eB = snapBot(z, c, gb);   // its first and last row, on the shared lines
+  const Cuts k = cutsFor(c, z);
+  // Any ink lights a glyph's first or last LED row when shrinking a lot, or when it
+  // is a point narrower than two LEDs (the flag of a 1, the foot of a V).
+  auto point = [&](int row) {
+    int n = 0;
+    for (int cx = q.l; cx < q.l + q.inkSrc; cx++) if (srcEff(g + cx * bands, row, gt, gb, eT, eB)) n++;
+    return n * q.inkOut < 2 * q.inkSrc;
+  };
+  const bool ptT = point(eT), ptB = point(eB), shrink = 2 * z.px < z.h;
 
   // Clip the output rectangle to the surface first. A 176 px glyph on a
   // 32 px wall then costs 32 rows, not 176 with 144 of them thrown away
   // inside sPixel(). Purely a speed guard - sPixel() rejects the same
   // pixels either way, so the picture is unchanged.
-  int ox0 = x < 0 ? -x : 0, ox1 = outW;
-  if (x + outW > s.W) ox1 = s.W - x;
+  int ox0 = q.Lo, ox1 = q.Lo + q.inkOut;
+  if (x + ox0 < 0) ox0 = max(ox0, -x - z.sm);          // its thickening may still show
+  if (x + ox1 > s.W) ox1 = min(ox1, s.W - x + (z.sm ? 1 : 0));
   int oy0 = y < 0 ? -y : 0, oy1 = z.px;
   if (y + z.px > s.H) oy1 = s.H - y;
 
-  const int lo = z.top, hi = z.top + z.h;
-  for (int ox = ox0; ox < ox1; ox++) {
-    int sx0 = (ox * w) / outW;
-    int sx1 = ((ox + 1) * w) / outW;
-    if (sx1 <= sx0) sx1 = sx0 + 1;
-    if (sx1 > w) sx1 = w;
-    for (int oy = oy0; oy < oy1; oy++) {
-      int sy0 = lo + (oy * z.h) / z.px;
-      int sy1 = lo + ((oy + 1) * z.h) / z.px;
-      if (sy1 <= sy0) sy1 = sy0 + 1;
-      if (sy1 > hi) sy1 = hi;
-      bool lit = false;
-      for (int cx = sx0; cx < sx1 && !lit; cx++) {
-        const uint8_t *cb = g + cx * bands;
-        for (int cy = sy0; cy < sy1; cy++)
-          if ((cb[cy >> 3] >> (cy & 7)) & 1) { lit = true; break; }
+  const bool hair = f.hair && z.px <= HAIR_ROWS && z.px < z.h && q.inkOut <= HAIR_COLS;
+  const int vx0 = ox0, vx1 = ox1, vy0 = oy0, vy1 = oy1;
+  if (hair) { ox0 = q.Lo; ox1 = q.Lo + q.inkOut; oy0 = 0; oy1 = z.px; }   // it looks at neighbours
+
+  // Lights one LED, and its thickening. Called right to left along a row, so
+  // room[] holds the dark LEDs before the next stroke.
+  uint8_t room[256];
+  if (z.sm) memset(room, 255, sizeof(room));
+  auto put = [&](int ox, int oy, bool lit) {
+    if (lit) sPixel(s, x + ox, y + oy, on);
+    if (!z.sm) return;
+    if (!lit) { if (room[oy] < 255) room[oy]++; return; }
+    for (int k = 1; k <= z.sm && k < room[oy]; k++) sPixel(s, x + ox + k, y + oy, on);
+    room[oy] = 0;
+  };
+
+  // Units: along x a source column is inkOut wide and an output column is
+  // inkSrc wide; along y, between two cuts len source rows make n LED
+  // rows, so a source row is n tall and an output row is len tall.
+  // Every overlap below is then a whole number and no division is rounded.
+  for (int ox = ox1 - 1; ox >= ox0; ox--) {
+    const int xa = q.l * q.inkOut + (ox - q.Lo) * q.inkSrc, xb = xa + q.inkSrc;
+    const int cx0 = xa / q.inkOut;
+    int cx1 = (xb - 1) / q.inkOut;
+    if (cx1 >= q.w) cx1 = q.w - 1;
+    for (int oy = oy0, j = 0; oy < oy1; oy++) {
+      while (oy >= k.o[j + 1]) j++;
+      const int n = k.o[j + 1] - k.o[j], len = k.s[j + 1] - k.s[j];
+      const int need = q.inkSrc * len;     // the area of one LED
+      const int ya = k.s[j] * n + (oy - k.o[j]) * len, yb = ya + len;
+      const int cy0 = ya / n, cy1 = (yb - 1) / n;
+      const bool first = cy0 <= eT && eT <= cy1 && ya <= eT * n, last = cy0 <= eB && eB <= cy1 && yb >= (eB + 1) * n;
+      int cov = 0, edge = 0;               // edge: ink of its first and last row
+      for (int cx = cx0; cx <= cx1; cx++) {
+        int ovx = (xb < (cx + 1) * q.inkOut ? xb : (cx + 1) * q.inkOut) - (xa > cx * q.inkOut ? xa : cx * q.inkOut);
+        if (ovx <= 0) continue;
+        const uint8_t *col = g + cx * bands;
+        for (int cy = cy0; cy <= cy1; cy++) {
+          int ovy = (yb < (cy + 1) * n ? yb : (cy + 1) * n) - (ya > cy * n ? ya : cy * n);
+          if (ovy > 0 && srcEff(col, cy, gt, gb, eT, eB)) {
+            cov += ovx * ovy;
+            if ((first && cy == eT) || (last && cy == eB)) edge += ovx;
+          }
+        }
       }
-      if (lit) sPixel(s, x + ox, y + oy, on);
+      const bool tip = (ptT && first) || (ptB && last) || (shrink && ((cy0 <= eT && eT <= cy1) || (cy0 <= eB && eB <= cy1)));
+      // The edge keeps a thin serif and a thick one ending on the same LED row.
+      const bool lit = cov * 2 >= need || (cov > 0 && tip) || edge * 2 >= q.inkSrc;
+      if (hair) cv[ox - q.Lo][oy] = lit ? 100 : (uint8_t)(cov * 200 / need);
+      else      put(ox, oy, lit);
     }
   }
+  if (hair)
+    for (int ox = vx1 - 1; ox >= vx0; ox--)
+      for (int oy = vy0; oy < vy1; oy++) put(ox, oy, hairline(ox - q.Lo, oy, q.inkOut, z.px));
 }
 
 // Proportional: every glyph has its own width, so this has to walk the
@@ -453,8 +555,7 @@ static int textWidth(const char *str, const Sz &z, const GFont &f) {
 // Characters entirely off the surface are skipped WITHOUT being rasterised.
 // Without this, a 190-character message at 4x in a mirrored link mode costs
 // about 425,000 sPixel() calls per scroll step, almost all of them rejected
-// after the call - which starves server.handleClient() and makes the
-// dashboard stop responding.
+// after the call.
 static void sText(Surf &s, int x, int y, const char *str, const Sz &z, bool on,
                   const GFont &f) {
   const int gp = gapOut(f, z);
@@ -467,105 +568,6 @@ static void sText(Surf &s, int x, int y, const char *str, const Sz &z, bool on,
 }
 
 /* =====================================================================
-   6. REFRESH  (one pair of timers per channel)
-   ===================================================================== */
-static inline void oeWrite(Chan &c, bool on) {
-  digitalWrite(c.pin->oe, (on == (bool)OE_ON_HIGH) ? HIGH : LOW);
-}
-
-static int rowForSection(int p, int k) {
-#if ROWMAP_INTERLEAVED
-  return p + k * PHASES;
-#else
-  return p * ROWS_PER_PHASE + k;
-#endif
-}
-
-// Drive OE to its off level using the GPIO registers directly, so this is
-// safe to run from an ISR-dispatched timer. It touches only DRAM (the Chan
-// struct) and memory-mapped registers - never flash.
-static void IRAM_ATTR blankCb(void *arg) {
-  Chan &c = *(Chan *)arg;
-  const int pin = c.oePin;
-  if (c.oeOffLevel) {
-    if (pin < 32) GPIO.out_w1ts = (1u << pin);
-    else          GPIO.out1_w1ts.val = (1u << (pin - 32));
-  } else {
-    if (pin < 32) GPIO.out_w1tc = (1u << pin);
-    else          GPIO.out1_w1tc.val = (1u << (pin - 32));
-  }
-}
-
-static void scanCb(void *arg) {
-  Chan &c = *(Chan *)arg;
-  // Claim busy BEFORE testing enabled. setGrid() clears enabled and then
-  // waits for busy, so this ordering guarantees it can never free buffers
-  // out from under a callback that has already passed the test.
-  c.scanBusy = true;
-  if (!c.scanEnabled) { c.scanBusy = false; return; }
-  const int p = c.phase;
-  const uint8_t *src = c.fbShow;
-
-  for (int slot = 0; slot < c.bytesPhase; slot++) {
-#if COLBLOCK_OUTER
-    const int b = slot / ROWS_PER_PHASE;
-    const int n = slot % ROWS_PER_PHASE;
-#else
-    const int n = slot / c.bytesRow;
-    const int b = slot % c.bytesRow;
-#endif
-#if SECTION_HIGH_FIRST
-    const int k = ROWS_PER_PHASE - 1 - n;
-#else
-    const int k = n;
-#endif
-    uint8_t v = src[rowForSection(p, k) * c.bytesRow + b];
-    c.txbuf[slot] = DATA_ON_LOW ? (uint8_t)~v : v;
-  }
-
-  c.spi->beginTransaction(SPISettings(spiHz, MSBFIRST, SPI_EDGE_MODE));
-  c.spi->writeBytes(c.txbuf, c.bytesPhase);
-  c.spi->endTransaction();
-
-  oeWrite(c, false);
-  digitalWrite(c.pin->lat, HIGH);
-  digitalWrite(c.pin->lat, LOW);
-  digitalWrite(c.pin->a, (p >> 0) & 1);
-  digitalWrite(c.pin->b, (p >> 1) & 1);
-  oeWrite(c, true);
-
-  // Fixed on-time, so a late callback dims a row rather than brightening it.
-  // With TWO channels this only fully holds when the blank timer is
-  // ISR-dispatched (see chanBegin): in task dispatch the blank can queue
-  // behind the other channel's scan callback and the row stays lit longer.
-  esp_timer_stop(c.tBlank);
-  esp_timer_start_once(c.tBlank, ((uint64_t)c.phaseUs * 95 / 100) * c.brightness / 100);
-
-  c.phase = (p + 1) % PHASES;
-  c.scanBusy = false;
-}
-
-static void setBrightness(Chan &c, int percent) {
-  c.brightness = constrain(percent, 1, 100);
-}
-
-// Phase length must exceed the time to shift a phase out. Recomputed when
-// the panel count or SPI clock changes.
-static void recomputeTiming(Chan &c) {
-  uint32_t shiftUs = (uint32_t)(((uint64_t)c.bytesPhase * 8 * 1000000ULL) / spiHz);
-  uint32_t want = shiftUs * 2 + 250;
-  c.phaseUs = (want < 1200) ? 1200 : want;
-  if (c.timerRun) {
-    esp_timer_stop(c.tScan);
-    esp_timer_start_periodic(c.tScan, c.phaseUs);
-  }
-}
-
-static void recomputeAllTiming() {
-  for (int i = 0; i < NCH; i++) recomputeTiming(ch[i]);
-}
-
-/* =====================================================================
    7. (RE)CONFIGURING A CHANNEL'S GRID
    ===================================================================== */
 static bool setGrid(Chan &c, int px, int py) {
@@ -573,15 +575,7 @@ static bool setGrid(Chan &c, int px, int py) {
   py = constrain(py, 1, MAX_PANELS);
   if (px * py > MAX_PANELS) return false;
 
-  // Stop the scan and WAIT for any in-flight callback to actually leave.
-  // A fixed delay would only be a timing assumption: the callback's
-  // duration scales with the panel count and inversely with the SPI clock,
-  // both user-settable, so "long enough" today becomes a use-after-free
-  // inside writeBytes() the moment someone picks 1 MHz on a long chain.
-  c.scanEnabled = false;
-  esp_timer_stop(c.tScan);
-  c.timerRun = false;
-  for (int w = 0; w < 500 && c.scanBusy; w++) delay(1);
+  drvPause(c);                // returns once no scan is using the buffers
 
   c.panelsX = px; c.panelsY = py;
   c.nPanels = px * py;
@@ -616,56 +610,118 @@ static bool setGrid(Chan &c, int px, int py) {
     free(c.bufA); free(c.bufB); free(c.txbuf);
     c.bufA = c.bufB = c.txbuf = nullptr;
     c.fbShow = c.fbDraw = nullptr;
-    c.scanEnabled = false;
-    c.timerRun = false;
-    oeWrite(c, false);
+    drvDark(c);
     Serial.printf("!! channel %c disabled: no memory for framebuffers\n",
                   'A' + (int)(&c - ch));
     return false;
   }
   c.fbShow = c.bufA; c.fbDraw = c.bufB;
 
-  recomputeTiming(c);
-  esp_timer_start_periodic(c.tScan, c.phaseUs);
-  c.timerRun = true;
-  c.scanEnabled = true;
+  drvResume(c);
 
   int chIdx = (int)(&c - ch);
   Serial.printf("[grid %c] %d x %d panels = %d x %d px, %d bytes/phase, %lu Hz frame\n",
                 'A' + chIdx, c.panelsX, c.panelsY, c.logW, c.logH, c.bytesPhase,
-                (unsigned long)(1000000UL / (c.phaseUs * PHASES)));
+                (unsigned long)(1000000UL / (rowPeriodUs(chIdx) * PHASES)));
   return true;
 }
 
 /* =====================================================================
    8. DRAWING THE MESSAGE
    ===================================================================== */
+// Painting letters is the dearest job here and a scrolling message needs it at
+// every step. So it is painted once, into a strip, and each step copies the part
+// that shows. Too long, or too little memory left: it is painted every time.
+#define STRIP_MAX   24576        // bytes, for one message
+#define HEAP_SPARE  40000        // always left free
+
+static void stripBuild(Surf &s) {
+  stripFree(s);
+  s.stripOld = false;
+  const Sz z = szOf(s);
+  const GFont &f = sfFace(s);
+  const int w = textWidth(s.msg, z, f), row = (w + 7) / 8;
+  const size_t need = (size_t)row * s.msgPx;
+  if (!need || need > STRIP_MAX || ESP.getFreeHeap() < need + HEAP_SPARE) return;
+  uint8_t *bits = (uint8_t *)calloc(1, need);
+  if (!bits) return;
+  Surf t = {};                              // only W, H, paint and stripRow are read
+  t.W = w; t.H = s.msgPx; t.paint = bits; t.stripRow = row;
+  sText(t, 0, 0, s.msg, z, true, f);
+  s.strip = bits; s.stripRow = row; s.stripW = w;
+}
+
+// Copies the visible part of the strip, its left edge at column x0.
+static void stripDraw(Surf &s, int x0, int y0) {
+  const int first = x0 < 0 ? -x0 / 8 : 0, last = min(s.stripRow, (s.W - x0 + 7) / 8);
+  for (int r = max(0, -y0); r < s.msgPx && y0 + r < s.H; r++) {
+    const uint8_t *row = s.strip + r * s.stripRow;
+    for (int b = first; b < last; b++)
+      for (uint8_t v = row[b], k = 0; v; v <<= 1, k++)
+        if (v & 0x80) sPixel(s, x0 + b * 8 + k, y0 + r, true);
+  }
+}
+
+// Columns until a scrolling message repeats: at least the display width, so the
+// second copy always enters from the edge and never pops up in the middle.
+static int scrollPeriod(const Surf &s) {
+  const int w = (s.strip ? s.stripW : textWidth(s.msg, szOf(s), sfFace(s))) + GAP_PX;
+  return w > s.W ? w : s.W;
+}
+
 // Draws the scrolling picture at the current position without moving it, so a
 // change of row offset shows at once and the text does not jump back to the start.
 static void drawScrollFrame(Surf &s) {
-  const GFont &f = gf(s.font);
-  const Sz z = { s.msgPx, s.msgH, s.msgTop };
-  int w = textWidth(s.msg, z, f);
-  int y = (s.H - s.msgPx) / 2 + s.yOff;
+  if (s.stripOld) stripBuild(s);
+  const int y = (s.H - s.msgPx) / 2 + s.yOff, x2 = s.scrollX + scrollPeriod(s);
   sClear(s, false);
-  sText(s, s.scrollX, y, s.msg, z, true, f);
-  sText(s, s.scrollX + w + GAP_PX, y, s.msg, z, true, f);
+  if (s.strip) {
+    stripDraw(s, s.scrollX, y);
+    stripDraw(s, x2, y);
+  } else {
+    const GFont &f = sfFace(s);
+    const Sz z = szOf(s);
+    sText(s, s.scrollX, y, s.msg, z, true, f);
+    sText(s, x2, y, s.msg, z, true, f);
+  }
   sPresent(s);
 }
 
 static void stepScroll(Surf &s) {
   drawScrollFrame(s);
-  const Sz z = { s.msgPx, s.msgH, s.msgTop };
-  int w = textWidth(s.msg, z, gf(s.font));
-  if (--s.scrollX <= -(w + GAP_PX)) s.scrollX = 0;
+  if (--s.scrollX <= -scrollPeriod(s)) s.scrollX = 0;
+}
+
+// Where the lit pixels of a message start and end, counted from the start of
+// its advance. Spaces and the empty edge of a glyph (its side bearings) do not
+// count, so centring these puts the INK in the middle, not the invisible box.
+// False when nothing is lit.
+static bool inkSpan(const char *str, const Sz &z, const GFont &f, int *first, int *last) {
+  const int gp = gapOut(f, z);
+  int x = 0, a = -1, b = -1;
+  for (; *str; str++) {
+    const GGeom q = glyphGeom(f, *str, z);
+    if (q.inkSrc) {
+      if (a < 0) a = x + q.Lo;
+      b = x + q.Lo + q.inkOut + z.sm;
+    }
+    x += q.adv + gp;
+  }
+  if (a < 0) return false;
+  *first = a; *last = b;
+  return true;
 }
 
 static void drawStatic(Surf &s) {
   sClear(s, false);
-  const GFont &f = gf(s.font);
-  const Sz z = { s.msgPx, s.msgH, s.msgTop };
-  int w = textWidth(s.msg, z, f);
-  sText(s, (s.W - w) / 2, (s.H - s.msgPx) / 2 + s.yOff, s.msg, z, true, f);
+  const GFont &f = sfFace(s);
+  const Sz z = szOf(s);
+  // Centre the lit pixels, not the advance box: a "1" or a ">" has empty
+  // space on one side and would otherwise sit visibly off centre.
+  int a = 0, b = 0, x;
+  if (inkSpan(s.msg, z, f, &a, &b)) x = (s.W - (b - a)) / 2 - a;
+  else                              x = (s.W - textWidth(s.msg, z, f)) / 2;
+  sText(s, x, (s.H - s.msgPx) / 2 + s.yOff, s.msg, z, true, f);
   sPresent(s);
 }
 
@@ -683,9 +739,7 @@ static void drawIdentify() {
       for (int gx = 0; gx < c.panelsX; gx++) {
         char lab[12];
         snprintf(lab, sizeof(lab), "%c%d", 'A' + ci, gridToModule(c, gx, gy) + 1);
-        // always font 0: the label has letters in it, and a digits-only
-        // font would draw nothing at all for "A1".
-        const GFont &f0 = gf(0);
+        const GFont &f0 = LABEL_FONT;      // small enough for one panel, whatever font is chosen
         int hpx = (PANEL_H >= 16 && textWidth(lab, boxSz(f0, f0.height * 2), f0) <= PANEL_W - 2)
                   ? f0.height * 2 : f0.height;
         const Sz lz = boxSz(f0, hpx);
@@ -695,6 +749,23 @@ static void drawIdentify() {
         sFillRect(t, gx * PANEL_W + 2, gy * PANEL_H + PANEL_H - 2,
                   PANEL_W - 4, 1, true);   // underline marks the panel edge
       }
+    chanPresent(c);
+  }
+}
+
+// Test patterns: 2 = every LED on (dead LEDs, power supply), 3 = a one-LED
+// frame round every panel (chain, panel count, a panel in the wrong place).
+static void drawPattern(int mode) {
+  for (int ci = 0; ci < NCH; ci++) {
+    Chan &c = ch[ci];
+    if (!c.fbDraw) continue;
+    chanClear(c, mode == 2);
+    if (mode == 3)
+      for (int y = 0; y < c.logH; y++)
+        for (int x = 0; x < c.logW; x++) {
+          const int px = x % PANEL_W, py = y % PANEL_H;
+          if (px == 0 || px == PANEL_W - 1 || py == 0 || py == PANEL_H - 1) chanLogPixel(c, x, y, true);
+        }
     chanPresent(c);
   }
 }
@@ -711,42 +782,43 @@ static void resolvePx(Surf &s, const GFont &f) {
   }
   if (s.msgPx < 1)   s.msgPx = 1;
   if (s.msgPx > 255) s.msgPx = 255;
-  const Sz z = sizeFor(s.msg, s.msgPx, f);
-  s.msgTop = z.top; s.msgH = z.h;
+  s.sz = sizeFor(s.msg, s.msgPx, f);
+  s.stripOld = true;
 }
 
 static void applySurf(Surf &s) {
-  const GFont &f = gf(s.font);
+  const GFont &f = sfFace(s);
   resolvePx(s, f);
-  const Sz z = { s.msgPx, s.msgH, s.msgTop };
+  const Sz z = szOf(s);
   int w = textWidth(s.msg, z, f);
   if (s.modeSel == 0) s.scrolling = (w > s.W);
   else                s.scrolling = (s.modeSel == 2);
 
   s.scrollX = 0; s.lastScroll = 0;
-  if (s.scrolling) stepScroll(s); else drawStatic(s);
+  if (s.scrolling) stepScroll(s);
+  else             { stripFree(s); drawStatic(s); }
 }
 
 // Recompute a surface's scale and scroll decision without drawing it, so
-// the reported state stays truthful while identify mode owns the panels.
+// the reported state stays truthful while a test pattern owns the panels.
 static void resolveSurf(Surf &s) {
-  const GFont &f = gf(s.font);
+  const GFont &f = sfFace(s);
   resolvePx(s, f);
-  const Sz z = { s.msgPx, s.msgH, s.msgTop };
+  const Sz z = szOf(s);
   int w = textWidth(s.msg, z, f);
   s.scrolling = (s.modeSel == 0) ? (w > s.W) : (s.modeSel == 2);
 }
 
 static void applyAll() {
-  if (identifyOn) {
-    // Keep scale/scrolling in step with any grid or link change made while
-    // identify is on, otherwise the first frame after leaving identify is
-    // drawn at the old geometry's scale.
-    for (int i = 0; i < nSurf; i++) resolveSurf(sf[i]);
-    drawIdentify();
+  if (testMode) {
+    // Keep scale/scrolling in step with any grid or link change made while a
+    // pattern is on, otherwise the first frame after leaving it is drawn at
+    // the old geometry's scale.
+    for (int i = 0; i < NCH; i++) if (surfUsed(i)) resolveSurf(sf[i]);
+    if (testMode == 1) drawIdentify(); else drawPattern(testMode);
     return;
   }
-  for (int i = 0; i < nSurf; i++) applySurf(sf[i]);
+  for (int i = 0; i < NCH; i++) if (surfUsed(i)) applySurf(sf[i]);
 }
 
 /* =====================================================================
@@ -788,17 +860,16 @@ static void settingsLoad() {
   for (int i = 0; i < NCH; i++) {
     Chan &c = ch[i]; Surf &s = sf[i];
     char n[16];
-    snprintf(n, sizeof(n), "msg%d", i);
-    if (prefs.isKey(n))                      prefs.getString(n, s.msg, sizeof(s.msg));
-    else if (i == 0 && prefs.isKey("msg"))   prefs.getString("msg", s.msg, sizeof(s.msg));
+    // The message is NOT loaded: it comes from the radio board a moment after
+    // power-up, and an old saved score would only ever be wrong.
 
-    int gx = geti("px", i, i == 0 ? CAB_PX : 1), gy = geti("py", i, i == 0 ? CAB_PY : 1);   // read once:
+    int gx = geti("px", i, CAB_FIRST_PX(i)), gy = geti("py", i, CAB_FIRST_PY(i));   // read once:
     c.panelsX    = constrain(gx, 1, MAX_PANELS);        // constrain() is a
     c.panelsY    = constrain(gy, 1, MAX_PANELS);        // macro, 3 evaluations
     if (c.panelsX * c.panelsY > MAX_PANELS) c.panelsX = c.panelsY = 1;
     s.sizePx     = constrain(geti("spx", i, 0), 0, 255);
     s.yOff       = clampY(geti("yo", i, 0));
-    s.font       = constrain(geti("fn4", i, 0), 0, GFONT_COUNT - 1);
+    setFontByte(s, (uint8_t)((geti("fn4", i, FONT_DEFAULT) & 0x7F) | (geti("bold", i, 0) ? FONT_BOLD : 0)));
     s.modeSel    = geti("mode", i, 0);
     int sp = geti("speed", i, 40), br = geti("bright", i, 100);
     s.scrollMs   = constrain(sp, 10, 500);
@@ -815,17 +886,17 @@ static void settingsLoad() {
       savedCustom[i] = (got > 0);
     }
   }
-  int sp0  = geti("spi", 0, 4);
-  spiMHz   = constrain(sp0, 1, 20);
-  int lk   = prefs.getInt("link", 0);
-  linkMode = constrain(lk, 0, 3);
+  spiMHz   = geti("spi", 0, 4);             // setSpeed() checks it
+  linkMode = prefs.getInt("link", CAB_FIRST_LINK);
+  if (!linkValid(linkMode, NCH)) linkMode = CAB_FIRST_LINK;
+  outSel   = prefs.getInt("flip", 0);
+  if (outSel < 0 || outSel >= outMapCount(NCH)) outSel = 0;
   prefs.end();
-  // In a joined mode both channels are always driven at one brightness, but
-  // they are stored separately. Without this a board saved in Separate mode
-  // with A at 100% and B at 20%, then switched to joined and saved, comes
-  // back as a visibly two-tone wall until someone touches the slider.
-  if (linkMode) for (int i = 1; i < NCH; i++) ch[i].brightness = ch[0].brightness;
-  spiHz = (uint32_t)spiMHz * 1000000UL;
+  // Joined channels are always driven at one brightness, but they are stored
+  // separately. Without this a board saved in Separate mode with A at 100% and
+  // B at 20%, then switched to joined and saved, comes back as a visibly
+  // two-tone wall until someone touches the slider.
+  for (int i = 0; i < NCH; i++) ch[i].brightness = ch[surfIndexFor(i)].brightness;
 }
 
 static void settingsSave() {
@@ -834,9 +905,11 @@ static void settingsSave() {
     Chan &c = ch[i]; Surf &s = sf[i];
     char n[16];
     #define PUT_I(key, val) do { snprintf(n, sizeof(n), "%s%d", key, i); prefs.putInt(n, (val)); } while (0)
-    snprintf(n, sizeof(n), "msg%d", i); prefs.putString(n, s.msg);
+    snprintf(n, sizeof(n), "msg%d", i);
+    if (prefs.isKey(n)) prefs.remove(n);     // older firmware stored the score here
     PUT_I("px", c.panelsX);  PUT_I("py", c.panelsY);
     PUT_I("spx", s.sizePx);    PUT_I("mode", s.modeSel); PUT_I("fn4", s.font); PUT_I("yo", s.yOff);
+    PUT_I("bold", s.bold ? 1 : 0);
     PUT_I("speed", s.scrollMs); PUT_I("bright", c.brightness);
     PUT_I("serp", c.serp);   PUT_I("right", c.right);
     PUT_I("below", c.below); PUT_I("rev", c.rev);
@@ -847,16 +920,16 @@ static void settingsSave() {
   }
   prefs.putInt("spi0", spiMHz);
   prefs.putInt("link", linkMode);
+  prefs.putInt("flip", outSel);
   prefs.end();
   Serial.println(F("[saved to flash]"));
 }
-
 
 /* =====================================================================
    10. ESP-NOW LINK
    =====================================================================
    One transmitter, many receivers, each addressed individually, and each
-   receiver driving TWO channels of panels.
+   receiver driving two or three channels of panels.
 
    Discovery is automatic: a receiver announces itself every few seconds
    and whenever asked, so the transmitter builds its device list on its
@@ -887,9 +960,6 @@ static void ensurePeer(const uint8_t *mac) {
   memcpy(p.peer_addr, mac, 6);
   p.channel = 0;                           // 0 = whatever the radio is on now
   p.encrypt = false;
-  // This receiver runs WIFI_STA, so the default ifidx (WIFI_IF_STA) is
-  // correct here. On the AP-side transmitter it must be WIFI_IF_AP or
-  // every send fails with ESP_ERR_ESPNOW_IF while receiving still works.
   p.ifidx = WIFI_IF_STA;
   esp_now_add_peer(&p);
 }
@@ -898,22 +968,23 @@ static void fillMsg(Msg &m, uint8_t type, int ci) {
   memset(&m, 0, sizeof(m));
   m.magic = PROTO_MAGIC; m.type = type; m.ver = PROTO_VER;
   m.ch = ci;
+  m.flags = NCH;                           // how many outputs this board has
   strncpy(m.name, nodeName, sizeof(m.name) - 1);
   strncpy(m.id, CAB_ID, sizeof(m.id) - 1);
-  m.field = (ci == 0) ? CAB_FIELD : CAB_FIELD_B;
+  m.field = (ci == 0) ? CAB_FIELD : (ci == 1) ? CAB_FIELD_B : CAB_FIELD_C;
+  m.flip = outSel;
   m.linkMode = linkMode;
   m.spiMHz   = spiMHz;
-  m.ident    = identifyOn;
+  m.ident    = testMode;
   Chan &c = ch[ci];
   Surf &s = sf[surfIndexFor(ci)];
   m.px = c.panelsX; m.py = c.panelsY;
   m.serp = c.serp; m.right = c.right; m.below = c.below; m.rev = c.rev;
   m.bright = c.brightness;
   m.custom = c.custom;
-  memset(m.ord, 0, sizeof(m.ord));         // zero the tail; only the first
-  memcpy(m.ord, c.ord, c.nPanels);         // nPanels bytes are ever compared
+  memcpy(m.ord, c.ord, c.nPanels);         // only these bytes are ever compared
   m.sizePx = (uint8_t)s.sizePx; m.modeSel = s.modeSel; m.speed = s.scrollMs;
-  m.font = s.font; m.yOff = (int8_t)s.yOff;
+  m.font = fontByte(s); m.yOff = (int8_t)s.yOff;
   m.uptime = millis() / 1000;
   strncpy(m.text, s.msg, sizeof(m.text) - 1);
 }
@@ -929,12 +1000,13 @@ static void sendTo(const uint8_t *mac, uint8_t type, int ci) {
 // The transmitter re-pushes periodically so a rebooted receiver repairs
 // itself; without this check every re-push would call applyAll() and jerk
 // a scrolling message back to its start a few times a minute.
-static bool sameAsCurrent(const Msg &m) {
-  if (m.ch > 1) return false;
+static bool sameSettings(const Msg &m) {
+  if (m.ch >= NCH) return false;
   Chan &c = ch[m.ch];
   Surf &s = sf[surfIndexFor(m.ch)];
   return m.linkMode == linkMode && m.spiMHz == spiMHz
-      && (bool)m.ident == identifyOn
+      && m.ident == testMode
+      && m.flip == outSel
       && m.px == c.panelsX && m.py == c.panelsY
       && (bool)m.serp == c.serp && (bool)m.right == c.right
       && (bool)m.below == c.below && (bool)m.rev == c.rev
@@ -942,29 +1014,31 @@ static bool sameAsCurrent(const Msg &m) {
       && (bool)m.custom == c.custom
       && memcmp(m.ord, c.ord, c.nPanels) == 0
       && m.sizePx == s.sizePx && m.modeSel == s.modeSel
-      && m.font == s.font && m.yOff == s.yOff
-      && (int)m.speed == s.scrollMs
-      && strncmp(s.msg, m.text, sizeof(m.text) - 1) == 0;
+      && m.font == fontByte(s) && m.yOff == s.yOff
+      && (int)m.speed == s.scrollMs;
+}
+static bool sameAsCurrent(const Msg &m) {
+  return sameSettings(m)
+      && strncmp(sf[surfIndexFor(m.ch)].msg, m.text, sizeof(m.text) - 1) == 0;
 }
 
 static void applyState(const Msg &m) {
-  if (m.ch > 1) return;
+  if (m.ch >= NCH) return;
   // Addressed by MAC but owned by ID: a state for another cabinet is not ours.
   if (m.id[0] && strncmp(m.id, CAB_ID, sizeof(m.id) - 1) != 0) return;
   if (sameAsCurrent(m)) return;           // nothing to do, do not disturb
+  const bool settingsChanged = !sameSettings(m);
 
   Chan &c = ch[m.ch];
 
   // Node-level first: linkMode decides which surface this channel feeds,
   // so it must be settled before the surface fields are written.
   bool linkChanged = (m.linkMode != linkMode);
-  if (m.linkMode <= 3) linkMode = m.linkMode;
+  if (linkValid(m.linkMode, NCH)) linkMode = m.linkMode; else linkChanged = false;
 
-  int newSpi = constrain((int)m.spiMHz, 1, 20);
-  if (newSpi != spiMHz) { spiMHz = newSpi;
-                          spiHz = (uint32_t)spiMHz * 1000000UL;
-                          recomputeAllTiming(); }
-  identifyOn = m.ident;
+  if (constrain((int)m.spiMHz, 1, 20) != spiMHz) setSpeed(m.spiMHz);
+  testMode = min((int)m.ident, TEST_MAX);
+  if (m.flip != outSel) applyOutMap(m.flip);
 
   // Per channel
   bool gridChanged = (m.px != c.panelsX || m.py != c.panelsY);
@@ -990,19 +1064,22 @@ static void applyState(const Msg &m) {
   Surf &s = sf[surfIndexFor(m.ch)];
   // Only the row offset changed on a scrolling surface: move it in place
   // instead of restarting the scroll from the left edge.
-  const bool moveOnly = !gridChanged && !linkChanged && !identifyOn && s.scrolling
+  const bool moveOnly = !gridChanged && !linkChanged && !testMode && s.scrolling
       && strncmp(s.msg, m.text, sizeof(m.text) - 1) == 0
-      && m.sizePx == s.sizePx && m.modeSel == s.modeSel && m.font == s.font
+      && m.sizePx == s.sizePx && m.modeSel == s.modeSel && m.font == fontByte(s)
       && (int)m.speed == s.scrollMs;
   strncpy(s.msg, m.text, sizeof(s.msg) - 1); s.msg[sizeof(s.msg) - 1] = 0;
   s.sizePx = m.sizePx;
   s.yOff   = clampY(m.yOff);
   s.modeSel  = constrain((int)m.modeSel, 0, 2);
-  s.font     = constrain((int)m.font, 0, GFONT_COUNT - 1);
+  setFontByte(s, m.font);
   s.scrollMs = constrain((int)m.speed, 10, 500);
 
   if (moveOnly) drawScrollFrame(s); else applyAll();
-  saveDue = millis() + 30000;             // debounced flash write
+  // A flash write stops the CPU's instruction cache for milliseconds and the
+  // panels show it as a flash. The score changes every ball but is not saved
+  // (the radio board re-sends it), so only a real SETTING change is written.
+  if (settingsChanged) saveDue = millis() + 30000;   // debounced flash write
 }
 
 // Runs in the WiFi task, so it only queues. Drawing or resizing the grid
@@ -1019,6 +1096,7 @@ static void onRecv(const uint8_t *mac, const uint8_t *data, int len) {
   memcpy(&it.m, data, sizeof(it.m));
   if (it.m.magic != PROTO_MAGIC || it.m.ver != PROTO_VER) return;
   if (it.m.type != MSG_DISCOVER && it.m.type != MSG_STATE) return;
+  it.m.font = fontFix(it.m.font);          // so a removed font never looks like a change
   xQueueSend(rxQueue, &it, 0);             // full queue: TX re-sends anyway
 }
 
@@ -1072,6 +1150,7 @@ static void nowBegin() {
   rxQueue = xQueueCreate(12, sizeof(RxItem));
   WiFi.mode(WIFI_STA);
   WiFi.disconnect();                       // never join a router
+  WiFi.setSleep(false);                    // it must hear the radio board at any moment
   prefs.begin("p10", true);
   int last = prefs.getInt("rfch", ESPNOW_CHANNEL);
   prefs.end();
@@ -1101,7 +1180,7 @@ static void handleLine(char *str) {
       case 'n': Serial.printf("[id %s  name %s: set CAB_PRESET in cabinet.h]\n", CAB_ID, nodeName); return;
       case 'h': selCh = constrain(atoi(str + 2), 0, NCH - 1);
                 Serial.printf("[editing channel %c]\n", 'A' + selCh); return;
-      case 'l': linkMode = constrain(atoi(str + 2), 0, 3);
+      case 'l': if (linkValid(atoi(str + 2), NCH)) linkMode = atoi(str + 2);
                 relayout(); applyAll();
                 Serial.printf("[link %d]\n", linkMode); return;
       case 'g': { int a = 1, b = 1;
@@ -1109,14 +1188,16 @@ static void handleLine(char *str) {
                     setGrid(c, a, b); relayout(); applyAll(); }
                   return; }
       case 'b': setBrightness(c, atoi(str + 2));
-                if (linkMode) for (int i = 0; i < NCH; i++) setBrightness(ch[i], atoi(str + 2));
+                for (int i = 0; i < NCH; i++) if (surfIndexFor(i) == surfIndexFor(selCh)) setBrightness(ch[i], c.brightness);
                 Serial.printf("[bright %d]\n", (int)c.brightness); return;
       case 'v': s.scrollMs = constrain(atoi(str + 2), 10, 500); return;
-      case 'f': spiMHz = constrain(atoi(str + 2), 1, 20);
-                spiHz = (uint32_t)spiMHz * 1000000UL; recomputeAllTiming(); return;
-      case 't': s.font = constrain(atoi(str + 2), 0, GFONT_COUNT - 1);
-                if (identifyOn) applyAll(); else applySurf(s);
+      case 'f': setSpeed(atoi(str + 2)); return;
+      case 't': setFontByte(s, (uint8_t)((atoi(str + 2) & 0x7F) | (s.bold ? FONT_BOLD : 0)));
+                if (testMode) applyAll(); else applySurf(s);
                 Serial.printf("[font %d %s]\n", s.font, gf(s.font).name); return;
+      case 'k': s.bold = !s.bold;
+                if (testMode) applyAll(); else applySurf(s);
+                Serial.printf("[bold %s]\n", s.bold ? "on" : "off"); return;
       case 'o': { int a = 0, b = 0;                                         // /o 3 5
                   if (sscanf(str + 2, "%d %d", &a, &b) == 2) {
                     if (swapModules(c, a - 1, b - 1)) applyAll();
@@ -1126,14 +1207,20 @@ static void handleLine(char *str) {
                   for (int k = 0; k < c.nPanels; k++) Serial.printf(" %d", c.ord[k] + 1);
                   Serial.println();
                   return; }
-      case 'i': identifyOn = !identifyOn; applyAll(); return;
+      case 'i': testMode = testMode ? 0 : 1; applyAll(); return;
+      case 'p': testMode = constrain(atoi(str + 2), 0, TEST_MAX); applyAll();
+                Serial.printf("[test %d: 0 off, 1 identify, 2 all on, 3 edges]\n", testMode); return;
       case 's': s.modeSel = (s.modeSel == 2) ? 0 : 2;
-                if (identifyOn) applyAll(); else applySurf(s); return;
+                if (testMode) applyAll(); else applySurf(s); return;
       case 'c': s.msg[0] = 0;
-                if (identifyOn) applyAll(); else applySurf(s); return;
+                if (testMode) applyAll(); else applySurf(s); return;
       case 'w': settingsSave(); return;
+      case 'd': driverDiag();
+                Serial.printf("[board] %u MHz, chip %.0f C, %u bytes free (lowest %u)\n", (unsigned)getCpuFrequencyMhz(),
+                              temperatureRead(), (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getMinFreeHeap());
+                return;
       case 'm': Serial.printf("[mac %s]\n", WiFi.macAddress().c_str()); return;
-      default:  Serial.println(F("[/n NAME /h CH /l LINK /g X Y /b /v /f /t FONT /o A B /i /s /c /w /m]"));
+      default:  Serial.println(F("[/n NAME /h CH /l LINK /g X Y /b /v /f /t FONT /k BOLD /o A B /i /p TEST /s /c /w /d /m]"));
                 return;
     }
   }
@@ -1154,60 +1241,10 @@ static void pollSerial() {
 /* =====================================================================
    12. SETUP / LOOP
    ===================================================================== */
-static void chanBegin(int i) {
-  Chan &c = ch[i];
-  c.pin = &PINS[i];
-  c.spi = (i == 0) ? &spiBus0 : &spiBus1;
-
-  c.oePin      = c.pin->oe;              // DRAM copies for the ISR blank
-  c.oeOffLevel = OE_ON_HIGH ? false : true;
-
-  pinMode(c.pin->oe, OUTPUT);  pinMode(c.pin->a, OUTPUT);
-  pinMode(c.pin->b, OUTPUT);   pinMode(c.pin->lat, OUTPUT);
-  oeWrite(c, false);
-  digitalWrite(c.pin->lat, LOW);
-
-  c.spi->begin(c.pin->clk, -1, c.pin->data, -1);   // MISO -1: never claim an address pin
-
-  const int driven[] = { c.pin->oe, c.pin->a, c.pin->b, c.pin->clk, c.pin->lat, c.pin->data };
-  for (unsigned k = 0; k < sizeof(driven) / sizeof(driven[0]); k++)
-    gpio_set_drive_capability((gpio_num_t)driven[k], GPIO_DRIVE_CAP_3);
-
-  esp_timer_create_args_t a = {};
-  a.callback = &scanCb;  a.arg = &c; a.dispatch_method = ESP_TIMER_TASK;
-  a.name = (i == 0) ? "scanA" : "scanB";
-  esp_timer_create(&a, &c.tScan);
-  // The blank timer must not be queued behind the OTHER channel's scan
-  // callback, so ask for ISR dispatch where the core offers it.
-  //
-  // ESP_TIMER_ISR only EXISTS as an enumerator when the core was compiled
-  // with CONFIG_ESP_TIMER_SUPPORTS_ISR_DISPATCH_METHOD. Arduino-ESP32 2.x
-  // normally is not, and then the name does not compile at all:
-  //     error: 'ESP_TIMER_ISR' was not declared in this scope
-  // So the choice has to be made by the preprocessor - a runtime fallback
-  // cannot rescue a symbol that never compiled. Task dispatch is a correct
-  // fallback; it only allows a little brightness variation between the two
-  // channels on long chains at low SPI clocks.
-  esp_timer_create_args_t b = {};
-  b.callback = &blankCb; b.arg = &c;
-  b.name = (i == 0) ? "blankA" : "blankB";
-  c.tBlank = nullptr;
-#ifdef CONFIG_ESP_TIMER_SUPPORTS_ISR_DISPATCH_METHOD
-  b.dispatch_method = ESP_TIMER_ISR;
-  if (esp_timer_create(&b, &c.tBlank) != ESP_OK || !c.tBlank) {
-    b.dispatch_method = ESP_TIMER_TASK;      // accepted but refused at runtime
-    c.tBlank = nullptr;
-    esp_timer_create(&b, &c.tBlank);
-    if (i == 0) Serial.println(F("[timer] blank runs in task context"));
-  }
-#else
-  b.dispatch_method = ESP_TIMER_TASK;        // this core has no ISR dispatch
-  esp_timer_create(&b, &c.tBlank);
-  if (i == 0) Serial.println(F("[timer] blank runs in task context"));
-#endif
-}
-
 void setup() {
+#if NCH == 2
+  setCpuFrequencyMhz(160);                // cooler. The S3 stays at 240: its CPU makes the panel clock
+#endif
   Serial.begin(115200);
   delay(300);
 
@@ -1215,17 +1252,20 @@ void setup() {
     ch[i].panelsX = ch[i].panelsY = 1;
     ch[i].brightness = 100;
     ch[i].serp = true;
-    sf[i].sizePx = 0; sf[i].yOff = 0; sf[i].modeSel = 0; sf[i].scrollMs = 40; sf[i].font = 0;
+    sf[i].sizePx = 0; sf[i].yOff = 0; sf[i].modeSel = 0; sf[i].scrollMs = 40; sf[i].font = FONT_DEFAULT;
   }
-  strcpy(sf[0].msg, "A");
-  strcpy(sf[1].msg, "B");
+  for (int i = 0; i < NCH; i++) { sf[i].msg[0] = 'A' + i; sf[i].msg[1] = 0; }
 
-  for (int i = 0; i < NCH; i++) chanBegin(i);
+  driverBegin();                          // pins dark, scan task and timers made
   settingsLoad();
+  setSpeed(spiMHz);
+  applyOutMap(outSel);                    // before any grid is scanned
   for (int i = 0; i < NCH; i++) setGrid(ch[i], ch[i].panelsX, ch[i].panelsY);
   for (int i = 0; i < NCH; i++) applySavedOrder(i);
+  for (int i = 0; i < NCH; i++) setBrightness(ch[i], ch[i].brightness);   // starts the dimming timer if needed
   relayout();
   applyAll();
+  driverStart();
   nowBegin();
 
   Serial.printf("\n=== P10 RECEIVER \"%s\" ===\n", nodeName);
@@ -1234,18 +1274,32 @@ void setup() {
   for (int i = 0; i < NCH; i++)
     Serial.printf("channel %c  %d x %d panels = %d x %d px, phase %u us, frame %lu Hz\n",
                   'A' + i, ch[i].panelsX, ch[i].panelsY, ch[i].logW, ch[i].logH,
-                  (unsigned)ch[i].phaseUs,
-                  (unsigned long)(1000000UL / (ch[i].phaseUs * PHASES)));
-  Serial.printf("link %d, SPI %lu Hz, ESP-NOW channel %d (follows the transmitter)\n",
-                linkMode, (unsigned long)spiHz, radioCh);
-  Serial.println("serial: type text, or /n NAME /h CH /l LINK /g X Y /b /v /f /t FONT /o A B /i /s /c /w /m");
+                  (unsigned)rowPeriodUs(i),
+                  (unsigned long)(1000000UL / (rowPeriodUs(i) * PHASES)));
+  Serial.printf("link %d, outputs %d, clock %d MHz, ESP-NOW channel %d (follows the radio board)\n",
+                linkMode, NCH, spiMHz, radioCh);
+  Serial.println("serial: type text, or /n NAME /h CH /l LINK /g X Y /b /v /f /t FONT /k BOLD /o A B /i /p TEST /s /c /w /d /m");
+}
+
+// How long loop() may sleep: until the next scroll step, 5 ms at most.
+static uint32_t idleMs() {
+  uint32_t wait = 5;
+  if (!testMode)
+    for (int i = 0; i < NCH; i++) {
+      if (!surfUsed(i) || !sf[i].scrolling) continue;
+      const uint32_t gone = millis() - sf[i].lastScroll, step = sf[i].scrollMs;
+      wait = gone >= step ? 0 : min(wait, step - gone);
+    }
+  return wait;
 }
 
 void loop() {
   pollSerial();
 
+  // The processor rests here. A packet ends the wait at once.
   static RxItem it;
-  while (rxQueue && xQueueReceive(rxQueue, &it, 0) == pdTRUE) handleRx(it);
+  if (xQueueReceive(rxQueue, &it, pdMS_TO_TICKS(idleMs())) == pdTRUE)
+    do handleRx(it); while (xQueueReceive(rxQueue, &it, 0) == pdTRUE);
   findTx();
 
   // Announce periodically. This is what lets the transmitter discover a
@@ -1256,10 +1310,13 @@ void loop() {
     for (int i = 0; i < NCH; i++) sendTo(linked ? txMac : BCAST, MSG_ANNOUNCE, i);
   }
 
-  if (saveDue && millis() >= saveDue) { saveDue = 0; settingsSave(); }
+  if (saveDue && (int32_t)(millis() - saveDue) >= 0) { saveDue = 0; settingsSave(); }
 
-  if (identifyOn) return;
-  for (int i = 0; i < nSurf; i++) {
+  driverLoop();                           // refresh timing and the flicker watch
+
+  if (testMode) return;
+  for (int i = 0; i < NCH; i++) {
+    if (!surfUsed(i)) continue;
     Surf &s = sf[i];
     if (s.scrolling && millis() - s.lastScroll >= (uint32_t)s.scrollMs) {
       s.lastScroll = millis();

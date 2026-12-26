@@ -7,7 +7,7 @@
 
    gateway to radio:
      {"cmd":"score","seq":N,"new":0|1,"f":[19 strings]}
-     {"cmd":"set","id":"BOWLN"|"*","ch":0,"a":{"font":2,"szpx":30,"text":"HI",...}}
+     {"cmd":"set","id":"BOWLN"|"*","ch":0,"a":{"font":2,"bold":1,"szpx":30,"text":"HI",...}}
      {"cmd":"push","id":"BOWLN"|"*"}   {"cmd":"forget","id":"BOWLN"}
      {"cmd":"discover"}  {"cmd":"save"}  {"cmd":"hello"}
    radio to gateway:
@@ -33,7 +33,7 @@ static int  linkLen = 0;
 static bool skipping = false;          // inside a line that was too long: drop up to its newline
 
 static void linkBegin() {
-  Serial2.setRxBufferSize(2048);
+  Serial2.setRxBufferSize(4096);           // holds a score while flash is written
   Serial2.begin(LINK_BAUD, SERIAL_8N1, LINK_RX_PIN, LINK_TX_PIN);
 }
 
@@ -83,13 +83,19 @@ static void cmdScore(JsonDocument &doc) {
   uint64_t seq = doc["seq"] | (uint64_t)0;
   if (!doc["new"].as<bool>() && haveScore && seq < lastSeq) return;   // older than what we have
   int f = 0;
+  bool differs = !haveScore;
   for (JsonVariant v : arr) {
     const char *s = v.as<const char *>();
-    strlcpy(lastValues[f++], s ? s : "", FIELD_LEN);
+    char one[FIELD_LEN];
+    strlcpy(one, s ? s : "", FIELD_LEN);
+    if (strncmp(one, lastValues[f], FIELD_LEN) != 0) differs = true;
+    strlcpy(lastValues[f++], one, FIELD_LEN);
   }
+  // The scorer repeats the same score every 10 s: only a real change ends a test.
+  if (differs) for (int i = 0; i < MAX_CAB; i++) for (int c = 0; c < MAX_CH; c++) testOn[i][c] = false;
   lastSeq = seq;
   haveScore = true;
-  markDirty();
+  if (differs) markDirty();
   int k = 0;
   for (int i = 0; i < MAX_CAB; i++)
     if (cab[i].used && applyFields(i)) nextPush[i] = millis() + 10UL * k++;   // spaced so the radio queue is not flooded
@@ -97,12 +103,15 @@ static void cmdScore(JsonDocument &doc) {
 
 static void cmdSet(JsonDocument &doc) {
   const char *id = doc["id"] | "";
-  const int c = constrain((int)(doc["ch"] | 0), 0, NCH - 1);
+  const int c = constrain((int)(doc["ch"] | 0), 0, MAX_CH - 1);
   JsonObject args = doc["a"].as<JsonObject>();
   if (args.isNull()) return;
+  const bool all = strcmp(id, "*") == 0;
+  int n = 0;
   for (int i = 0; i < MAX_CAB; i++) {
     if (!cab[i].used) continue;
-    if (strcmp(id, "*") != 0 && strncmp(cab[i].id, id, CAB_ID_LEN - 1) != 0) continue;
+    if (!all && strncmp(cab[i].id, id, CAB_ID_LEN - 1) != 0) continue;
+    if (c >= cab[i].nch) continue;              // this cabinet has no such channel
     const uint8_t px = cab[i].c[c].px, py = cab[i].c[c].py;
     for (JsonPair kv : args) {
       const char *k = kv.key().c_str();
@@ -114,7 +123,8 @@ static void cmdSet(JsonDocument &doc) {
     if (cab[i].c[c].px * cab[i].c[c].py > MAX_PANELS) { cab[i].c[c].px = px; cab[i].c[c].py = py; }
     else if (cab[i].c[c].px != px || cab[i].c[c].py != py) buildOrder(i, c);
     applyFields(i);
-    pushCab(i);
+    if (all) nextPush[i] = millis() + 10UL * n++;   // spaced: 19 cabinets at once overflow the radio queue
+    else     pushCab(i);
     linkCab(i);
   }
   markDirty();
@@ -122,8 +132,13 @@ static void cmdSet(JsonDocument &doc) {
 
 static void cmdPush(JsonDocument &doc) {
   const char *id = doc["id"] | "*";
-  for (int i = 0; i < MAX_CAB; i++)
-    if (cab[i].used && (strcmp(id, "*") == 0 || strncmp(cab[i].id, id, CAB_ID_LEN - 1) == 0)) pushCab(i);
+  const bool all = strcmp(id, "*") == 0;
+  int n = 0;
+  for (int i = 0; i < MAX_CAB; i++) {
+    if (!cab[i].used) continue;
+    if (all) nextPush[i] = millis() + 10UL * n++;
+    else if (strncmp(cab[i].id, id, CAB_ID_LEN - 1) == 0) pushCab(i);
+  }
 }
 
 static void cmdForget(JsonDocument &doc) {

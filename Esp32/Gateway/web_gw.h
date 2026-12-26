@@ -24,7 +24,6 @@
      * After a change, re-flash the gateway board only.
    ===================================================================== */
 #pragma once
-#include <Arduino.h>      // PROGMEM
 
 static const char PAGE[] PROGMEM = R"HTML(<!doctype html><html><head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
@@ -118,12 +117,14 @@ pre{font:12px/1.5 ui-monospace,Menlo,monospace;color:#8b949e;margin:0;white-spac
 <label>Cabinet</label>
 <div class="ro" id="nm">&nbsp;</div>
 <p class="hint" id="idh" style="text-align:left">&nbsp;</p>
-<label style="margin-top:14px">Link channels A and B</label>
+<label style="margin-top:14px">Join channels</label>
 <div class="seg" id="lk"><button data-v="0">Separate</button><button data-v="1">Side by side</button>
 <button data-v="2">Stacked</button><button data-v="3">Mirror</button></div>
+<div class="seg" id="lg" style="display:none;margin-top:6px"><button data-v="0">A + B + C</button>
+<button data-v="1">A + B</button><button data-v="2">B + C</button><button data-v="3">A + C</button></div>
 <p class="hint" id="lkh">&nbsp;</p>
 <label style="margin-top:14px">Channel</label>
-<div class="seg" id="cs"><button data-v="0">A</button><button data-v="1">B</button></div>
+<div class="seg" id="cs"><button data-v="0">A</button><button data-v="1">B</button><button data-v="2" id="chC" style="display:none">C</button></div>
 </div>
 
 <div class="card">
@@ -131,10 +132,12 @@ pre{font:12px/1.5 ui-monospace,Menlo,monospace;color:#8b949e;margin:0;white-spac
 <p class="hint">Set in this cabinet's own code (cabinet.h). To change it, edit that file and re-flash the cabinet.</p>
 </div>
 
-<div class="card" id="txtcard">
+<div class="card">
 <label for="txt" id="msglbl">Message</label>
 <input type="text" id="txt" maxlength="150" placeholder="type here" autocomplete="off">
 <button type="button" id="snd" class="sendbtn">Send</button>
+<button type="button" id="live" class="sendbtn" style="display:none">Resume live score</button>
+<p class="hint" id="tsth" style="display:none">Test text is showing. The live score is held back until you resume it or the score changes.</p>
 <div class="rv"><span id="winfo">&nbsp;</span><span id="fit">&nbsp;</span></div>
 </div>
 
@@ -151,13 +154,17 @@ pre{font:12px/1.5 ui-monospace,Menlo,monospace;color:#8b949e;margin:0;white-spac
 <div class="sw"><span>Chain starts at the right</span><button id="sw_right">off</button></div>
 <div class="sw"><span>Chain starts on the bottom row</span><button id="sw_below">off</button></div>
 <div class="sw"><span>Reverse whole order</span><button id="sw_rev">off</button></div>
-<div class="btns" style="margin-top:10px"><button id="ident" class="alt">Identify panels</button>
-<button id="ordrst" class="alt">Reset order</button></div>
+<div class="btns" style="margin-top:10px"><button id="ordrst" class="alt">Reset order</button></div>
+<label style="margin-top:14px">Test pattern (whole cabinet)</label>
+<div class="seg" id="tp"><button data-v="0">Off</button><button data-v="1">Identify</button>
+<button data-v="2">All LEDs</button><button data-v="3">Panel edges</button></div>
+<p class="hint" id="tph">&nbsp;</p>
 </div>
 
 <div class="card">
 <label for="fnt">Font</label>
 <select id="fnt"></select>
+<div class="seg" id="bld" style="margin-top:8px"><button data-v="0">Normal</button><button data-v="1" style="font-weight:800">Bold</button></div>
 <p class="hint" id="fnth">&nbsp;</p>
 </div>
 
@@ -173,7 +180,7 @@ pre{font:12px/1.5 ui-monospace,Menlo,monospace;color:#8b949e;margin:0;white-spac
 
 <div class="card">
 <label>Text position</label>
-<div class="seg" id="ypos">
+<div class="seg">
 <button id="yup">&#9650; Up</button><button id="ydn">&#9660; Down</button><button id="yct">Centre</button></div>
 <p class="hint" id="yh">&nbsp;</p>
 </div>
@@ -190,9 +197,12 @@ pre{font:12px/1.5 ui-monospace,Menlo,monospace;color:#8b949e;margin:0;white-spac
 <div class="rv"><span>1%</span><span id="brv"></span><span>100%</span></div></div>
 
 <div class="card"><div class="adv" id="advt">&#9656; Advanced</div><div id="panel">
-<label for="spi" style="margin-top:14px">Receiver SPI clock</label>
+<label for="spi" style="margin-top:14px">Panel clock</label>
 <input type="range" id="spi" min="1" max="20">
 <div class="rv"><span>1 MHz</span><span id="spiv"></span><span>20 MHz</span></div>
+<div class="sw" id="flipbox" style="margin-top:14px"><span>Swap outputs A and B (ribbons plugged in the wrong sockets)</span><button id="sw_flip">off</button></div>
+<div id="mapbox" style="display:none;margin-top:14px"><label for="omap">Which socket each channel uses</label>
+<select id="omap"></select></div>
 <pre id="st" style="margin-top:12px"></pre></div></div>
 </div>
 
@@ -202,9 +212,25 @@ pre{font:12px/1.5 ui-monospace,Menlo,monospace;color:#8b949e;margin:0;white-spac
 
 <script>
 var D=[],sel=null,CH=0,tmr={},NET=null,RADIO={};
-var LH=['A and B are two separate displays','One display: A on the left, B on the right',
- 'One display: A on top, B underneath','B repeats exactly what A shows'];
-var FONTS=[];
+// Link mode, output map and tests are described in proto.h; keep these the same.
+var LG=[[0,1,2],[0,1],[1,2],[0,2]];
+var MAPS=[[0,1,2],[1,0,2],[0,2,1],[2,1,0],[1,2,0],[2,0,1]];
+var TH=['Normal picture','Each panel shows its own number','Every LED on: look for dead ones. Draws the most power, about 4 A a panel',
+ 'A frame round every panel: look for one that is missing or in the wrong place'];
+q('omap').innerHTML=MAPS.map(function(m,i){return '<option value="'+i+'">'+m.map(function(s,c){
+ return 'ABC'.charAt(c)+' = socket '+(s+1)}).join(',  ')+'</option>'}).join('');
+// ALL CABINETS offers only what every cabinet has.
+function nch(d){return sel==='*'?2:d.c.length}
+// The channels that make one display with channel c.
+function group(d,c){var g=d.link&3?LG[d.link>>2].filter(function(x){return x<d.c.length}):[c];
+ return g.indexOf(c)<0?[c]:g}
+function linkHint(d){var k=d.link&3;
+ if(!k)return 'Every channel is a separate display';
+ var g=LG[d.link>>2].filter(function(x){return x<d.c.length}),n=g.map(function(c){return 'ABC'.charAt(c)});
+ var rest=d.c.length>g.length?'. The other channel is on its own':'';
+ return (k===1?'One display, left to right: '+n.join(', '):k===2?'One display, top to bottom: '+n.join(', '):
+  n.slice(1).join(' and ')+' repeat'+(n.length>2?'':'s')+' exactly what '+n[0]+' shows')+rest}
+var FONTS=[];   // by font number; removed fonts leave a gap
 function q(i){return document.getElementById(i)}
 // Names come from each cabinet's own code, so they are only ever shown as text.
 function esc(s){return String(s).replace(/[&<>"']/g,function(c){return '&#'+c.charCodeAt(0)+';'})}
@@ -216,7 +242,8 @@ function send(p){if(sel===null)return;fetch('/set?id='+encodeURIComponent(sel)+'
 function lazy(k,f,ms){clearTimeout(tmr[k]);tmr[k]=setTimeout(function(){send(f())},ms)}
 function seg(id,v){var b=q(id).getElementsByTagName('button');
  for(var i=0;i<b.length;i++)b[i].className=(b[i].getAttribute('data-v')==''+v)?'on':''}
-function surfH0(d){return 16*(d.link==0?d.c[CH].py:(d.link==2?d.c[0].py+d.c[1].py:d.c[0].py))}
+function surfH0(d){var h=group(d,CH).map(function(c){return 16*d.c[c].py}),k=d.link&3;
+ return k===2?h.reduce(function(a,b){return a+b}):k===1?Math.max.apply(null,h):h[0]}
 function surfH(d,ss){var h=surfH0(d);return ss.szpx?ss.szpx:(h>2?h-2:h)}
 // Text height in pixels. Fit = fill the display leaving one dark row top and bottom.
 // SZ.until holds the value just tapped for a moment, so a reply to an earlier
@@ -264,11 +291,11 @@ function devList(){var h='';
  for(var k=0;k<D.length;k++){var d=D[k];
   h+='<button class="dev'+(sel===d.id?' on':'')+'" data-id="'+esc(d.id)+'">'+
      '<span class="dot'+(d.on?'':' off')+'"></span>'+
-     '<span class="nm">'+esc(d.name)+'</span><span class="mt">'+esc(d.id)+'  A '+d.c[0].px+'x'+d.c[0].py+
-     '  B '+d.c[1].px+'x'+d.c[1].py+(d.dup?'  DUPLICATE':'')+'</span></button>'}
+     '<span class="nm">'+esc(d.name)+'</span><span class="mt">'+esc(d.id)+d.c.map(function(c,i){
+      return '  '+'ABC'.charAt(i)+' '+c.px+'x'+c.py}).join('')+(d.dup?'  DUPLICATE':'')+'</span></button>'}
  if(!D.length) h+='<p class="hint">no cabinets yet &mdash; power them on, they appear by themselves</p>';
  return h}
-// Same order as proto.h (FIELD_NAMES)
+// Same order as hardwareFields() in src/live/hardware.js
 var FIELDS=['Typed message','Total','Wickets','Extras','Batsman 1 name','Batsman 1 runs',
  'Batsman 2 name','Batsman 2 runs','Innings overs','Day overs','Bowler name','Bowler overs',
  'Bowler runs','Bowler wickets','Team 1 name','Team 2 name','Team 1, 1st innings',
@@ -310,6 +337,8 @@ function stripui(j){var n=j.net||{},m=j.match||{},radio=j.radio||{},h='';
  if(!radio.ok)w.push('The radio board is not answering. Check the three wires between the boards (TX to RX crossed, and GND) and that it has power.');
  if(radio.full)w.push('All 19 cabinet slots are used by other IDs. A new cabinet is being ignored. Forget one that is gone for good.');
  for(var i=0;i<D.length;i++)if(D[i].dup)w.push('Two boards announce the ID '+D[i].id+'. Give one of them its own CAB_PRESET and re-flash it.');
+ var old=D.filter(function(d){return d.old}).map(function(d){return d.name});
+ if(old.length)w.push('These cabinets have older software without the chosen font or bold. Flash RX_panel on them again: '+old.join(', ')+'.');
  q('warn').style.display=w.length?'block':'none';q('warn').textContent=w.join('  ');
  seg('mode',n.mode||1);
  q('modeh').textContent=n.mode===2?'Own network only. No router, no internet. Panels keep working.':
@@ -335,16 +364,21 @@ function draw(j){
  var d=cur();
  q('ctl').className=(sel===null||!d)?'off':'';
  if(!d)return;
- var cc=d.c[CH], si=d.link?0:CH, ss=d.s[si], L='AB'.charAt(CH);
+ var n3=nch(d)>2;if(CH>=nch(d))CH=0;
+ var cc=d.c[CH], gr=group(d,CH), si=gr[0], ss=d.s[si], L='ABC'.charAt(CH);
  var fi=(d.f||[0,0])[si]|0;
  q('shows').textContent=sel==='*'?'each cabinet shows its own field':FIELDS[fi]||'Typed message';
- q('txtcard').style.display=(sel==='*'||fi===0)?'':'none';
+ var tst=(d.tst||[0,0])[si]|0;
+ q('live').style.display=tst?'':'none';q('tsth').style.display=tst?'':'none';
+ if(tst&&sel!=='*')q('shows').textContent='Typed test text (live score paused)';
  q('nm').textContent=sel==='*'?'All cabinets':d.name;
  q('idh').textContent=sel==='*'?'':'ID '+d.id+'   address '+d.mac;
  if(document.activeElement!==q('txt')&&!dirty) q('txt').value=ss.text;
- seg('lk',d.link);seg('cs',CH);
- q('lkh').textContent=LH[d.link];
- q('msglbl').textContent=d.link?'Message (A + B joined)':'Message - channel '+L;
+ seg('lk',d.link&3);seg('lg',d.link>>2);seg('cs',CH);seg('tp',d.ident);
+ q('lg').style.display=n3&&(d.link&3)?'':'none';q('chC').style.display=n3?'':'none';
+ q('flipbox').style.display=n3?'none':'';q('mapbox').style.display=n3?'':'none';q('omap').value=d.flip;
+ q('lkh').textContent=linkHint(d);q('tph').textContent=TH[d.ident];
+ q('msglbl').textContent=gr.length>1?'Message ('+gr.map(function(c){return 'ABC'.charAt(c)}).join(' + ')+' joined)':'Message - channel '+L;
  q('pl').textContent='Panel layout - channel '+L;
  q('brl').textContent='Brightness - channel '+L;
  q('winfo').textContent=ss.text.length+' chars';
@@ -353,49 +387,52 @@ function draw(j){
  q('pxv').textContent=cc.px;q('pyv').textContent=cc.py;
  q('gridprev').innerHTML=gridHTML(cc,L);q('ordh').textContent=ordHint(cc);
  sw('sw_serp',cc.serp);sw('sw_right',cc.right);sw('sw_below',cc.below);sw('sw_rev',cc.rev);
- q('ident').textContent=d.ident?'Stop identify':'Identify panels';
  sizeui(ss.szpx,surfH(d,ss),surfH0(d));yui(ss.yoff);seg('md',ss.mode);
+ seg('bld',ss.bold|0);
  if(FONTS.length){q('fnt').value=ss.font;fonthint(d,ss)}
  q('spd').value=500-ss.speed;q('spdv').textContent=ss.speed+' ms/step';
  q('br').value=cc.bright;q('brv').textContent=cc.bright+'%';
- q('spi').value=d.spi;q('spiv').textContent=d.spi+' MHz';
- q('st').textContent='id      '+d.id+'\nmac     '+d.mac+'\nA       '+cc.px+'x'+cc.py+' panels ('+
-  (32*d.c[0].px)+'x'+(16*d.c[0].py)+' px)\nB       '+d.c[1].px+'x'+d.c[1].py+' panels ('+
-  (32*d.c[1].px)+'x'+(16*d.c[1].py)+' px)\nsent    '+d.sent+'\nacked   '+d.ack+
+ sw('sw_flip',d.flip);q('spi').value=d.spi;q('spiv').textContent=d.spi+' MHz';
+ q('st').textContent='id      '+d.id+'\nmac     '+d.mac+d.c.map(function(c,i){
+  return '\n'+'ABC'.charAt(i)+'       '+c.px+'x'+c.py+' panels ('+(32*c.px)+'x'+(16*c.py)+' px)'}).join('')+'\nsent    '+d.sent+'\nacked   '+d.ack+
   '\nfailed  '+d.fail+'\nrx up   '+d.rxup+'s'}
 q('devs').onclick=function(e){var b=e.target.closest('.dev');if(!b)return;
  discard();sel=b.getAttribute('data-id');poll()};
 q('cs').onclick=function(e){if(e.target.tagName!=='BUTTON')return;
  discard();CH=parseInt(e.target.getAttribute('data-v'),10);seg('cs',CH);draw({devs:D,up:0})};
 q('lk').onclick=function(e){if(e.target.tagName!=='BUTTON')return;
- send('link='+e.target.getAttribute('data-v'))};
-// The two things that silently bite: a font taller than the wall gets cut
-// off, and the digits-only fonts draw nothing at all for letters. Warn
-// here, before anything is pushed to a receiver.
+ var d=cur(),v=+e.target.getAttribute('data-v');if(!d)return;
+ send('link='+(v&&nch(d)>2?v+4*(d.link>>2):v))};
+q('lg').onclick=function(e){if(e.target.tagName!=='BUTTON')return;
+ var d=cur();if(!d||!(d.link&3))return;
+ send('link='+((d.link&3)+4*e.target.getAttribute('data-v')))};
+// Text taller than the wall is cut off, and a character the font does not
+// have is not drawn: warn about both here.
 function fonthint(d,ss){
  var f=FONTS[ss.font];if(!f){q('fnth').textContent='';return}
  var px=surfH0(d),mp=surfH(d,ss);
  var msg=[];
  if(mp>px)msg.push(mp+' px tall, display is '+px+' px - will be cut off');
- else if(mp*2<f.h)msg.push('drawn at '+mp+' px, under half its '+f.h+' px design - may be hard to read');
+ else if(mp<12)msg.push('only '+mp+' px tall - small letters are hard to read');
  var bad='',t=q('txt').value;
  for(var i=0;i<t.length;i++){var cc=t.charCodeAt(i);if(cc===32)continue;
   if(cc<f.f||cc>=f.f+f.c){if(bad.indexOf(t.charAt(i))<0)bad+=t.charAt(i)}}
  if(bad)msg.push('no glyph in this font for: '+bad);
  if(msg.length){q('fnth').className='hint warn';q('fnth').textContent=msg.join('  -  ')}
  else{q('fnth').className='hint';
-  q('fnth').textContent='text '+mp+' px tall'+(f.f===48?', digits 0-9 and : only':'')}}
+  q('fnth').textContent='text '+mp+' px tall'}}
 q('fnt').onchange=function(){send('font='+q('fnt').value)};
 var dirty=false;
 function discard(){dirty=false;q('snd').className='sendbtn';q('snd').textContent='Send'}
 function sendText(){discard();
  send('text='+encodeURIComponent(q('txt').value))}
 q('snd').onclick=sendText;
+q('live').onclick=function(){send('untest=1')};
 q('txt').onkeydown=function(e){if(e.key==='Enter'){e.preventDefault();sendText()}};
 q('txt').oninput=function(){dirty=true;q('snd').className='sendbtn dirty';q('snd').textContent='Send (not sent yet)';};
-['sz','md'].forEach(function(id){q(id).onclick=function(e){
+['sz','md','bld'].forEach(function(id){q(id).onclick=function(e){
  if(e.target.tagName!=='BUTTON')return;var v=e.target.getAttribute('data-v');
- seg(id,v);send((id==='sz'?'szpx=':'mode=')+v)}});
+ seg(id,v);send({sz:'szpx=',md:'mode=',bld:'bold='}[id]+v)}});
 document.querySelectorAll('.step button').forEach(function(b){b.onclick=function(){
  var d=cur();if(!d)return;var cc=d.c[CH],a=b.getAttribute('data-a'),px=cc.px,py=cc.py;
  if(a==='px+')px++;if(a==='px-')px--;if(a==='py+')py++;if(a==='py-')py--;
@@ -413,7 +450,10 @@ q('gridprev').onclick=function(e){
  if(!SEL||SEL===m){SEL=(SEL===m?0:m);poll();return}
  var a=SEL;SEL=0;send('swap='+a+','+m)};
 q('ordrst').onclick=function(){SEL=0;send('ordreset=1')};
-q('ident').onclick=function(){var d=cur();if(!d)return;send('ident='+(d.ident?0:1))};
+q('sw_flip').onclick=function(){var d=cur();if(!d)return;send('flip='+(d.flip?0:1))};
+q('omap').onchange=function(){send('flip='+q('omap').value)};
+q('tp').onclick=function(e){if(e.target.tagName!=='BUTTON')return;
+ send('ident='+e.target.getAttribute('data-v'))};
 q('spd').oninput=function(){var v=500-q('spd').value;q('spdv').textContent=v+' ms/step';
  lazy('s',function(){return 'speed='+(500-q('spd').value)},120)};
 q('br').oninput=function(){q('brv').textContent=q('br').value+'%';
@@ -432,8 +472,10 @@ function poll(){var a=document.activeElement;
  if(a===q('txt'))return;
  fetch('/devs').then(function(r){return r.json()}).then(draw)
  .catch(function(){q('dot').className='dot off';q('sub').textContent='no connection'})}
-fetch('/fonts').then(function(r){return r.json()}).then(function(a){FONTS=a;
- var h='';for(var i=0;i<a.length;i++)h+='<option value="'+i+'">'+a[i].n+'  ('+a[i].h+' px'+(a[i].f===48?', digits':'')+')</option>';
+fetch('/fonts').then(function(r){return r.json()}).then(function(a){
+ var h='';a.forEach(function(f){FONTS[f.i]=f;h+='<option value="'+f.i+'">'+f.n+'</option>'});
  q('fnt').innerHTML=h;poll()}).catch(function(){});
-poll(); setInterval(poll,2000);
+// Not while the page is in the background: it would only keep the board busy.
+poll(); setInterval(function(){if(!document.hidden)poll()},2000);
+document.addEventListener('visibilitychange',function(){if(!document.hidden)poll()});
 </script></body></html>)HTML";
